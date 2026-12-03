@@ -416,7 +416,7 @@ Apache License
    limitations under the License.
 ```
 
-## bare-fs 4.8.1
+## bare-fs 4.8.8
 
 ```text
 Apache License
@@ -1498,7 +1498,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 ```
 
-## tar-stream 3.2.1
+## tar-stream 3.3.0
 
 ```text
 The MIT License (MIT)
