@@ -35,6 +35,8 @@
     "bench:sandbox:docker": "bun scripts/sandbox-lab.ts docker --benchmark"
   },
   "dependencies": {
+    "@jitl/quickjs-singlefile-mjs-release-sync": "0.32.0",
+    "quickjs-emscripten-core": "0.32.0",
     "tar-stream": "3.3.0"
   },
   "devDependencies": {

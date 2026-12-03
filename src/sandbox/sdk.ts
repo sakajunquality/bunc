@@ -128,3 +128,32 @@ export function createRunner(input: RunnerOptions): Runner {
     },
   });
 }
+
+export interface WasmRunnerOptions {
+  resultsRoot: string;
+  /** Optional operator policy file; the default v1 policy applies otherwise. */
+  policy?: string;
+}
+
+/**
+ * Create an in-process runner for the experimental QuickJS/WebAssembly backend.
+ * It needs no privileges (tested on macOS arm64 and Linux arm64), but it is
+ * not Bun-compatible and not an isolation boundary; see docs/SANDBOX_WASM.md.
+ */
+export function createWasmRunner(input: WasmRunnerOptions): Runner {
+  if (typeof input.resultsRoot !== "string" || !isAbsolute(input.resultsRoot) || input.resultsRoot.includes("\0")) throw new TypeError("resultsRoot must be an absolute path");
+  if (input.policy !== undefined && (typeof input.policy !== "string" || !isAbsolute(input.policy) || input.policy.includes("\0"))) throw new TypeError("policy must be an absolute path");
+  const options = Object.freeze({ ...input });
+  return Object.freeze({
+    async run(requestValue: JobRequest, runOptions: RunOptions = {}): Promise<RunnerResult> {
+      const request = validateRequest(requestValue);
+      if (runOptions.signal?.aborted) throw new SandboxInfrastructureError("SUPERVISOR_INTERRUPTED", "The sandbox request was already cancelled", { cause: runOptions.signal.reason });
+      await mkdir(options.resultsRoot, { recursive: true, mode: 0o700 });
+      const resultDir = join(options.resultsRoot, randomUUID());
+      const { runWasmJob } = await import("./wasm.ts");
+      const result = await runWasmJob({ request, policy: options.policy, resultDir, signal: runOptions.signal });
+      try { return { ...validateJobResult(result), resultDirectory: resultDir }; }
+      catch (error) { throw new SandboxInfrastructureError("INVALID_RESULT", "The wasm backend produced an invalid result", { cause: error }); }
+    },
+  });
+}

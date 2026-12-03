@@ -7,6 +7,11 @@ It does not call a model, run a shell around source, install packages, or retain
 a live session. This path is separate from `bunc run` and the OCI RuntimeClass
 experiment. It does not implement OCI Runtime Specification conformance.
 
+An experimental [WebAssembly backend](SANDBOX_WASM.md) accepts the same request
+and produces the same result layout without Linux, root, or an image. It runs
+JavaScript in an in-process QuickJS engine with a minimal file API; it is not
+Bun-compatible and has a different, weaker trust model.
+
 This is laboratory software for trusted, operator-approved images on disposable
 Linux hosts. Namespaces share the outer Linux kernel. The implementation and
 its native fork bootstrap have not undergone a security audit. Do not use this

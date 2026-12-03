@@ -6,6 +6,7 @@ import { prepareEnvironment, parseEnvironmentDescriptor, inspectPreparedCache, r
 import { acquireStateRoot, recoverAbandonedJobs, preparedEnvironmentReferences } from "./state.ts";
 import { doctorLinuxSandbox, recoverLinuxSandbox } from "./linux.ts";
 import { runJob } from "./supervisor.ts";
+import type { JobResult } from "./contract.ts";
 import { readOperatorJSON } from "./operator.ts";
 import { createPreparationExecutor, recoverPreparationResources } from "./preparation.ts";
 
@@ -13,13 +14,38 @@ export const sandboxHelp = `Usage:
   bunc sandbox doctor --experimental-sandbox [--cgroup-parent PATH]
   bunc sandbox prepare --experimental-sandbox --layout PATH --environment FILE [--state-root PATH]
   bunc sandbox run --experimental-sandbox --environment FILE --request FILE --result-dir PATH [--policy FILE] [--state-root PATH] [--cgroup-parent PATH]
+  bunc sandbox run --experimental-sandbox --backend wasm --request FILE --result-dir PATH [--policy FILE]
   bunc sandbox gc --experimental-sandbox [--state-root PATH] [--cgroup-parent PATH]
   bunc sandbox cache --experimental-sandbox [--state-root PATH] [--remove KEY]
 
 Experimental offline Bun jobs for disposable Linux laboratories.
 No production isolation or hostile-image compatibility is claimed.
 The trusted operator configures paths; an agent supplies only request JSON.
+--backend wasm runs JavaScript in an in-process QuickJS/WebAssembly engine without
+privileges (tested on macOS arm64 and Linux arm64; not Windows). It is not
+Bun-compatible and not an isolation boundary.
 `;
+
+/** CLI exit status shared by every backend; the SDK checks the same mapping. */
+export function resultExitCode(result: JobResult): number {
+  if (result.cleanup === "incomplete" || !result.artifactsComplete || result.finalizationErrors.length) return 2;
+  if (result.outcome === "succeeded") return 0;
+  return ["failed", "timed_out", "cancelled", "resource_exhausted"].includes(result.outcome) ? 1 : 2;
+}
+
+async function runWasmCli(values: { request?: string; "result-dir"?: string; policy?: string }): Promise<number> {
+  if (!values.request || !values["result-dir"]) throw new Error("run --backend wasm requires --request and --result-dir");
+  const { runWasmJob } = await import("./wasm.ts");
+  const controller = new AbortController();
+  const cancel = () => controller.abort();
+  process.on("SIGTERM", cancel); process.on("SIGINT", cancel);
+  try {
+    const result = await runWasmJob({ request: resolve(values.request), resultDir: resolve(values["result-dir"]),
+      policy: values.policy ? resolve(values.policy) : undefined, signal: controller.signal });
+    console.log(JSON.stringify(result));
+    return resultExitCode(result);
+  } finally { process.off("SIGTERM", cancel); process.off("SIGINT", cancel); }
+}
 
 /** Replace this process so caller cancellation reaches the actual supervisor. */
 function enterPrivateMountNamespace(args: string[]): never {
@@ -47,16 +73,22 @@ export async function sandboxCli(args: string[], privateMount = false): Promise<
   const { values, positionals } = parseArgs({ args, allowPositionals: true, options: {
     "experimental-sandbox": { type: "boolean" }, environment: { type: "string" }, policy: { type: "string" },
     layout: { type: "string" }, request: { type: "string" }, "result-dir": { type: "string" },
-    "state-root": { type: "string", default: "/var/lib/bunc-sandbox" },
-    "cgroup-parent": { type: "string", default: "/sys/fs/cgroup/bunc-jobs" },
-    remove: { type: "string", multiple: true },
+    "state-root": { type: "string" }, "cgroup-parent": { type: "string" },
+    remove: { type: "string", multiple: true }, backend: { type: "string" },
   } });
   if (!values["experimental-sandbox"]) throw new Error("Sandbox commands require --experimental-sandbox; use only in a disposable Linux laboratory");
+  if (values.backend !== undefined && values.backend !== "linux") {
+    if (values.backend !== "wasm") throw new Error("--backend must be linux or wasm");
+    if (positionals.length !== 1 || positionals[0] !== "run") throw new Error("--backend wasm supports only sandbox run");
+    const linuxOnly = (["environment", "state-root", "cgroup-parent", "layout", "remove"] as const).filter(name => values[name] !== undefined);
+    if (linuxOnly.length) throw new Error(`--backend wasm does not accept --${linuxOnly.join(", --")}`);
+    return runWasmCli(values);
+  }
   if (process.platform !== "linux" || !["arm64", "x64"].includes(process.arch) || process.getuid?.() !== 0) throw new Error("Experimental sandbox requires root in a native Linux arm64/amd64 disposable host");
   const command = positionals[0];
   if (positionals.length !== 1 || !["doctor", "prepare", "run", "gc", "cache"].includes(command ?? "")) throw new Error("Unknown sandbox command");
   if (values.remove && command !== "cache") throw new Error("--remove is only supported by sandbox cache");
-  const stateRoot = resolve(values["state-root"]), cgroupParent = resolve(values["cgroup-parent"]);
+  const stateRoot = resolve(values["state-root"] ?? "/var/lib/bunc-sandbox"), cgroupParent = resolve(values["cgroup-parent"] ?? "/sys/fs/cgroup/bunc-jobs");
   if (command === "doctor") {
     const report = doctorLinuxSandbox({ cgroupParent });
     console.log(JSON.stringify(report));
@@ -74,9 +106,7 @@ export async function sandboxCli(args: string[], privateMount = false): Promise<
     const result = await runJob({ environment: resolve(values.environment), policy: values.policy ? resolve(values.policy) : undefined,
       request: resolve(values.request), resultDir: resolve(values["result-dir"]), stateRoot, cgroupParent });
     console.log(JSON.stringify(result));
-    if (result.cleanup === "incomplete" || !result.artifactsComplete || result.finalizationErrors.length) return 2;
-    if (result.outcome === "succeeded") return 0;
-    return ["failed", "timed_out", "cancelled", "resource_exhausted"].includes(result.outcome) ? 1 : 2;
+    return resultExitCode(result);
   }
   const lease = await acquireStateRoot(stateRoot);
   try {

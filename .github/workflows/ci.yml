@@ -23,6 +23,25 @@ jobs:
       - run: bun run check
       - run: bun run build
       - run: bun dist/bunc.js --help
+      - name: Run a wasm-backend job through the bundle and the standalone binary
+        run: |
+          set -euo pipefail
+          bun run build:binary
+          arch="$(uname -m | sed 's/x86_64/x64/; s/aarch64/arm64/')"
+          # Run copies from a directory with no node_modules, so the assets must be self-contained.
+          work="$(mktemp -d)"
+          cp dist/bunc.js "dist/bin/bunc-linux-$arch" examples/execute/request.json "$work/"
+          cd "$work"
+          test ! -e node_modules
+          run_job() {
+            "$@" sandbox run --experimental-sandbox --backend wasm \
+              --request request.json --result-dir "results/$name" > "$name.json"
+            bun -e 'const r = await Bun.file(process.argv[1]).json(); if (r.outcome !== "succeeded" || !r.artifactsComplete || r.artifacts.map(a => a.path).join() !== "report.txt,result.json") throw new Error(JSON.stringify(r))' "$name.json"
+            test "$(cat "results/$name/artifacts/result.json")" = '{"sum":6}'
+          }
+          mkdir results
+          name=bundle run_job bun --no-install ./bunc.js
+          name=standalone run_job "./bunc-linux-$arch"
       - name: Run the bunko-built web app through bunc
         run: bun run test:docker
       - name: Run the standalone binary without a host Bun installation

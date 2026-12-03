@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID, createHash } from "node:crypto";
-import { open, readlink, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { open, readlink, realpath, rm } from "node:fs/promises";
 import { constants as osConstants } from "node:os";
 import { join } from "node:path";
 import { createEmptyJobResult, readRequest, SandboxError, type JobResult, type Outcome, type ReasonCode } from "./contract.ts";
@@ -10,7 +10,7 @@ import { spawnLinuxSandbox, recoverLinuxSandbox, type LinuxSandboxProcess } from
 import { stageJobFiles, collectArtifacts } from "./files.ts";
 import { captureOutput } from "./streams.ts";
 import { readOperatorJSON } from "./operator.ts";
-import { reserveResultDirectory, releaseResultReservation, resultReservation } from "./results.ts";
+import { ensureStreamFiles, publishResult, reserveResultDirectory, resultReservation } from "./results.ts";
 
 export interface RunJobOptions {
   environment: string;
@@ -197,20 +197,10 @@ export async function runJob(options: RunJobOptions): Promise<JobResult> {
     result.cleanup = !cleaned ? "incomplete" : journal ? "complete" : "not_needed";
     if (lease) await lease.release();
     process.off("SIGTERM", cancel); process.off("SIGINT", cancel);
-    for (const stream of [result.stdout, result.stderr]) {
-      try { await writeFile(join(options.resultDir, stream.file), "", { flag: "wx", mode: 0o600 }); }
-      catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
-    }
+    await ensureStreamFiles(options.resultDir, result);
     result.limitsHit = [...new Set(result.limitsHit)];
     result.metrics.finalizeMs = Math.round(performance.now() - finalizationStarted);
-    const temporary = join(options.resultDir, ".result.json.tmp");
-    const receipt = await open(temporary, "wx", 0o600);
-    try { await receipt.writeFile(JSON.stringify(result, null, 2) + "\n"); await receipt.sync(); }
-    finally { await receipt.close(); }
-    await rename(temporary, join(options.resultDir, "result.json"));
-    const resultDirectory = await open(options.resultDir, "r");
-    try { await resultDirectory.sync(); } finally { await resultDirectory.close(); }
-    await releaseResultReservation(options.resultDir);
+    await publishResult(options.resultDir, result);
   }
   return result;
 }
