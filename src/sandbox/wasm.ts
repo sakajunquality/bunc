@@ -38,6 +38,7 @@ const WRITABLE_ROOTS = ["/output", "/work", "/tmp"] as const;
 const MAX_GUEST_PATH_BYTES = 4096;
 const JOB_BATCH = 1024;
 const GUEST_STACK_BYTES = 256 * 1024;
+const OUTPUT_BLOCK_BYTES = 64 * 1024;
 
 function digestJSON(value: unknown) { return `sha256:${createHash("sha256").update(JSON.stringify(value)).digest("hex")}`; }
 /** Well-formed and cut on a code-point boundary, so results always validate. */
@@ -140,7 +141,10 @@ export class VirtualFileSystem {
 
 /** Bounded combined stdout/stderr retention with the Linux backend's truncation flags. */
 export class BoundedOutput {
-  readonly chunks: [Buffer[], Buffer[]] = [[], []];
+  // Retained bytes are packed into fixed-size blocks, so host memory scales
+  // with the byte budget rather than with the number of writes.
+  private readonly blocks: [Buffer[], Buffer[]] = [[], []];
+  private readonly filled = [0, 0];
   readonly bytes = [0, 0];
   readonly truncated = [false, false];
   exceeded = false;
@@ -156,8 +160,26 @@ export class BoundedOutput {
   writeBytes(index: 0 | 1, bytes: Uint8Array, total = bytes.byteLength): void {
     if (this.exceeded) { this.truncated[index] = true; return; }
     const keep = Math.min(this.remaining, bytes.byteLength, total);
-    if (keep > 0) { this.chunks[index].push(Buffer.from(bytes.subarray(0, keep))); this.bytes[index]! += keep; this.retained += keep; }
+    if (keep > 0) { this.append(index, bytes.subarray(0, keep)); this.bytes[index]! += keep; this.retained += keep; }
     if (keep < total) this.overflow(index);
+  }
+  /** Retained bytes per stream, as views over the packed blocks. */
+  get chunks(): [Buffer[], Buffer[]] {
+    const view = (index: 0 | 1) => this.blocks[index].map((block, position, all) => position === all.length - 1 ? block.subarray(0, this.filled[index]) : block);
+    return [view(0), view(1)];
+  }
+  private append(index: 0 | 1, bytes: Uint8Array): void {
+    const blocks = this.blocks[index];
+    let offset = 0;
+    while (offset < bytes.byteLength) {
+      if (!blocks.length || this.filled[index] === blocks[blocks.length - 1]!.byteLength) {
+        blocks.push(Buffer.allocUnsafe(Math.min(OUTPUT_BLOCK_BYTES, this.limit))); this.filled[index] = 0;
+      }
+      const block = blocks[blocks.length - 1]!;
+      const count = Math.min(block.byteLength - this.filled[index]!, bytes.byteLength - offset);
+      block.set(bytes.subarray(offset, offset + count), this.filled[index]);
+      this.filled[index]! += count; offset += count;
+    }
   }
   write(index: 0 | 1, text: string): void { this.writeBytes(index, Buffer.from(text.toWellFormed(), "utf8")); }
 }
@@ -176,6 +198,16 @@ const GUEST_PRELUDE = String.raw`(function (host) {
   const charCodeAt = uncurry(String.prototype.charCodeAt), join = uncurry(Array.prototype.join);
   const u8Slice = uncurry(U8.prototype.slice), u16Subarray = uncurry(U16.prototype.subarray);
   const setAdd = uncurry(WeakSet.prototype.add), setHas = uncurry(WeakSet.prototype.has);
+  // Built-in view accessors: own properties on a view cannot redirect the copy.
+  const accessor = (proto, name) => uncurry(Object.getOwnPropertyDescriptor(proto, name).get), TypedArray = Object.getPrototypeOf(U8.prototype);
+  const typedView = [accessor(TypedArray, "buffer"), accessor(TypedArray, "byteOffset"), accessor(TypedArray, "byteLength")];
+  const dataView = [accessor(DataView.prototype, "buffer"), accessor(DataView.prototype, "byteOffset"), accessor(DataView.prototype, "byteLength")];
+  const viewBytes = data => {
+    let parts;
+    try { parts = [typedView[0](data), typedView[1](data), typedView[2](data)]; }
+    catch { parts = [dataView[0](data), dataView[1](data), dataView[2](data)]; }
+    return u8Slice(new U8(parts[0], parts[1], parts[2])).buffer;
+  };
   const parse = JSON.parse, stringify = JSON.stringify, toString = String, ErrorType = Error;
   const resolved = value => apply(promiseResolve, P, [value]), rejected = error => apply(promiseReject, P, [error]);
   const attempt = (fn, ...args) => { try { return resolved(apply(fn, undefined, args)); } catch (error) { return rejected(error); } };
@@ -267,7 +299,7 @@ const GUEST_PRELUDE = String.raw`(function (host) {
     if (typeof path !== "string") throw new TypeError("Bun.write() in the wasm backend needs a path string or a Bun.file()");
     if (typeof data === "string") return host.writeFile(path, encode(data));
     if (data instanceof AB) return host.writeFile(path, data);
-    if (isView(data)) return host.writeFile(path, u8Slice(new U8(data.buffer, data.byteOffset, data.byteLength)).buffer);
+    if (isView(data)) return host.writeFile(path, viewBytes(data));
     throw new TypeError("Bun.write() in the wasm backend accepts only string, ArrayBuffer, or typed array data");
   });
   const out = writer(1), err = writer(2);
@@ -468,6 +500,14 @@ async function collectVirtualArtifacts(fs: VirtualFileSystem, resultDir: string,
   if (directories.length + files.length > limits.artifactEntries) throw collectionError("ARTIFACT_LIMIT", "Artifact entry limit exceeded");
   if (directories.length > limits.artifactDirectories) throw collectionError("ARTIFACT_LIMIT", "Artifact directory limit exceeded");
   if (files.length > limits.artifactFiles) throw collectionError("ARTIFACT_LIMIT", "Artifact file limit exceeded");
+  // Names that differ only in case collide on case-insensitive volumes (the
+  // macOS default); refuse the set before any host write.
+  const folded = new Set<string>();
+  for (const name of [...directories, ...files.map(file => file.path)]) {
+    const key = name.normalize("NFC").toLowerCase();
+    if (folded.has(key)) throw collectionError("ARTIFACT_INVALID", `Artifact paths collide when compared case-insensitively: ${name}`);
+    folded.add(key);
+  }
   let total = 0;
   for (const file of files) {
     try { validateRelativePath(file.path, "artifact path", { depth: limits.pathDepth, bytes: limits.pathBytes }); }
@@ -628,9 +668,12 @@ export async function runWasmJob(options: RunWasmJobOptions): Promise<JobResult>
       }
       result.metrics.executeMs = Math.round(performance.now() - executionStarted);
     } finally {
-      // The whole engine instance is discarded after each job; a failed
-      // dispose (for example after a trap) leaves nothing reachable.
-      try { bridge?.release(); context.dispose(); runtime.dispose(); } catch { /* Discarded with the instance. */ }
+      // The whole engine instance, including its linear memory, is discarded
+      // after each job, so a failed dispose (for example after a trap) leaves
+      // nothing reachable. Each step is still attempted independently.
+      for (const step of [() => bridge?.release(), () => context.dispose(), () => runtime.dispose()]) {
+        try { step(); } catch { /* Discarded with the instance. */ }
+      }
     }
   } catch (error) {
     if (error instanceof SandboxError) {

@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { BoundedOutput, installHost, runWasmJob, WASM_ENVIRONMENT_DESCRIPTOR, WASM_ENVIRONMENT_DIGEST, VirtualFileSystem } from "../src/sandbox/wasm.ts";
@@ -305,8 +305,9 @@ test("a file read that cannot be allocated fails without touching engine memory"
 test("a stream file that cannot be written is reported and the receipt is still published", async () => {
   const resultDir = join(await directory(), "job");
   const job = runWasmJob({ request: { schemaVersion: 1, code: "console.log('lost'); while (true) await null;", limits: { timeoutMs: 300, memoryMiB: 128, stdioBytes: 1_024 } }, resultDir });
-  // The guest yields to the host between job batches, so this lands mid-run.
-  await Bun.sleep(100);
+  // The guest yields to the host between job batches, so this lands mid-run
+  // once admission has created the result directory.
+  while (!(await stat(resultDir).then(() => true, () => false))) await Bun.sleep(5);
   await writeFile(join(resultDir, "stdout.bin"), "foreign", { flag: "wx" });
   const result = await job;
   expect(validateJobResult(JSON.parse(await readFile(join(resultDir, "result.json"), "utf8")))).toEqual(result);
@@ -427,4 +428,31 @@ test("enforces the setup and finalization deadlines", async () => {
   const finalization = await run(code, limits(), { policy: await policyFile({ fixed: { finalizationTimeoutMs: 1 } }) });
   expect(finalization.result).toMatchObject({ outcome: "succeeded", artifactsComplete: false, artifacts: [], finalizationErrors: [{ code: "COLLECTION_TIMEOUT" }] });
   expect(await Bun.file(join(finalization.resultDir, "artifacts")).exists()).toBe(false);
+});
+
+test("typed array and DataView writes copy the real view, ignoring own properties", async () => {
+  const { result, resultDir } = await run(`
+    const view = new Uint8Array([10, 20]).subarray(1);
+    Object.defineProperty(view, "byteOffset", { value: 0 });
+    Object.defineProperty(view, "buffer", { value: new Uint8Array([99]).buffer });
+    await Bun.write("/output/view.bin", view);
+    await Bun.write("/output/data.bin", new DataView(new Uint8Array([1, 2, 3]).buffer, 2, 1));`, limits());
+  expect(result.outcome).toBe("succeeded");
+  expect([...await readFile(join(resultDir, "artifacts/view.bin"))]).toEqual([20]);
+  expect([...await readFile(join(resultDir, "artifacts/data.bin"))]).toEqual([3]);
+});
+
+test("artifact names that collide case-insensitively are refused before any write", async () => {
+  const { result, resultDir } = await run(`await Bun.write("/output/report.txt", "a"); await Bun.write("/output/Report.txt", "b");`, limits());
+  expect(result).toMatchObject({ outcome: "succeeded", artifactsComplete: false, artifacts: [] });
+  expect(result.finalizationErrors).toEqual([expect.objectContaining({ code: "ARTIFACT_INVALID" })]);
+  expect(await readdir(resultDir)).not.toContain("artifacts");
+});
+
+test("retained output is packed into blocks regardless of the number of writes", () => {
+  const output = new BoundedOutput(200_000, () => {});
+  for (let index = 0; index < 150_000; index++) output.write(0, "\n");
+  expect(output.chunks[0].length).toBe(3);
+  expect(Buffer.concat(output.chunks[0]).equals(Buffer.alloc(150_000, "\n"))).toBe(true);
+  expect(output.bytes[0]).toBe(150_000);
 });

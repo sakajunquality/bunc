@@ -42,7 +42,7 @@ On a macOS arm64 or Linux arm64 developer machine (Windows is unsupported),
 ```sh
 bun examples/execute/run-wasm.ts [/absolute/results/root]
 # Or through the CLI:
-mkdir -m 700 .bunc-output/wasm-results
+mkdir -p -m 700 .bunc-output/wasm-results
 bun src/runtime.ts sandbox run --experimental-sandbox --backend wasm \
   --request examples/execute/request.json --result-dir "$PWD/.bunc-output/wasm-results/job-001"
 ```
