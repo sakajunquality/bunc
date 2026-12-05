@@ -18,13 +18,27 @@ const originalFetch = globalThis.fetch;
 const encoder = new TextEncoder(), decoder = new TextDecoder();
 
 let fd = -1, reader = null, inbound = new Uint8Array(0), nextId = 1, writing = Promise.resolve();
+// Settles once the last descriptor closed by closeIfIdle is cancelled and
+// closed; open() waits for it, so two readers never share the device.
+let closing = Promise.resolve();
 const exchanges = new Map();
 let active = 0;
 const waiting = [];
 
-function acquire() {
+// A slot for one request; a waiter whose signal aborts leaves the queue
+// without taking a slot.
+function acquire(signal) {
   if (active < config.maxConcurrent) { active++; return Promise.resolve(); }
-  return new Promise(resolve => waiting.push(resolve));
+  return new Promise((resolve, reject) => {
+    const waiter = () => { signal?.removeEventListener("abort", onAbort); resolve(); };
+    const onAbort = () => {
+      const index = waiting.indexOf(waiter);
+      if (index >= 0) waiting.splice(index, 1);
+      reject(signal.reason);
+    };
+    waiting.push(waiter);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
 }
 function release() { const next = waiting.shift(); if (next) next(); else active--; }
 
@@ -51,14 +65,19 @@ function send(bytes) {
   return sent;
 }
 
-function open() {
-  if (fd >= 0) return;
-  fd = openSync(DEVICE, constants.O_RDWR | constants.O_NOCTTY | constants.O_NONBLOCK);
+async function open() {
+  while (fd < 0) {
+    const pending = closing;
+    await pending;
+    if (fd >= 0 || pending !== closing) continue;
+    fd = openSync(DEVICE, constants.O_RDWR | constants.O_NOCTTY | constants.O_NONBLOCK);
+  }
+  if (reader) return;
   const current = reader = Bun.file(fd).stream().getReader();
   (async () => {
     for (;;) {
       const { value, done } = await current.read();
-      if (done) break;
+      if (done || reader !== current) break;
       receive(value);
     }
   })().catch(error => { if (reader === current) failAll(new TypeError("fetch failed: the bunc network channel failed", { cause: error })); });
@@ -71,8 +90,8 @@ function closeIfIdle() {
   if (exchanges.size || fd < 0) return;
   const descriptor = fd, current = reader;
   fd = -1; reader = null; inbound = new Uint8Array(0);
-  writing = writing.then(async () => {
-    try { await current.cancel(); } catch {}
+  writing = closing = writing.then(async () => {
+    try { await current?.cancel(); } catch {}
     try { closeSync(descriptor); } catch {}
   });
 }
@@ -95,6 +114,28 @@ function receive(chunk) {
   }
 }
 
+// Read the body, failing as soon as it passes maxRequestBytes, before the
+// rest of a large stream is buffered.
+async function readBody(request) {
+  if (!request.body) return new Uint8Array(0);
+  const chunks = [], source = request.body.getReader();
+  let total = 0;
+  for (;;) {
+    const { value, done } = await source.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > config.maxRequestBytes) {
+      void source.cancel().catch(() => {});
+      throw networkError("request_too_large", "the request body exceeds network.maxRequestBytes");
+    }
+    chunks.push(value);
+  }
+  const body = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) { body.set(chunk, offset); offset += chunk.byteLength; }
+  return body;
+}
+
 function networkError(reason, message) {
   return new TypeError("fetch failed: " + message, { cause: { code: "BUNC_NETWORK_" + String(reason).toUpperCase(), reason } });
 }
@@ -106,12 +147,11 @@ async function proxiedFetch(input, init) {
   if (protocol !== "http:" && protocol !== "https:") return originalFetch(input, init);
   const signal = request.signal;
   if (signal?.aborted) throw signal.reason;
-  const body = request.body ? new Uint8Array(await request.arrayBuffer()) : new Uint8Array(0);
-  if (body.byteLength > config.maxRequestBytes) throw networkError("request_too_large", "the request body exceeds network.maxRequestBytes");
+  const body = await readBody(request);
   const redirectMode = request.redirect === "follow" ? "follow" : "manual";
   const head = encoder.encode(JSON.stringify({ method: request.method, url: request.url, headers: [...request.headers], redirect: redirectMode }));
   if (head.byteLength > MAX_HEAD) throw networkError("header", "the request head is too large");
-  await acquire();
+  await acquire(signal);
   if (signal?.aborted) { release(); throw signal.reason; }
   const id = nextId++;
   const payload = new Uint8Array(4 + head.byteLength + body.byteLength);
@@ -175,8 +215,12 @@ async function proxiedFetch(input, init) {
     };
     signal?.addEventListener("abort", onAbort, { once: true });
     exchanges.set(id, exchange);
-    try { open(); } catch (error) { exchange.fail(new TypeError("fetch failed: the bunc network channel is unavailable", { cause: error })); return; }
-    send(frame(REQUEST, id, payload)).catch(error => exchange.fail(new TypeError("fetch failed: the bunc network channel failed", { cause: error })));
+    open().then(
+      // A request aborted while the device was opening sends nothing; the
+      // device is closed again if nothing else uses it.
+      () => { if (done) { closeIfIdle(); return; } return send(frame(REQUEST, id, payload)).catch(error => exchange.fail(new TypeError("fetch failed: the bunc network channel failed", { cause: error }))); },
+      error => exchange.fail(new TypeError("fetch failed: the bunc network channel is unavailable", { cause: error })),
+    );
   });
 }
 

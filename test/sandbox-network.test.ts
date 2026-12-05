@@ -353,6 +353,56 @@ describe.skipIf(!opensslAvailable)("host-side proxy against a local HTTPS server
       proxy.close(); guest.stop(); upstream.close();
     }
   });
+  test("a chunked body is complete only at the empty line that ends the trailer section", async () => {
+    const raw = (end: string) => `HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n${end}`;
+    for (const [end, expected] of [["0\r\n\r\n", "ok"], ["0\r\nx-trailer: 1\r\n\r\n", "ok"], ["0\r\n", "upstream_protocol"], ["0\r\nx-trailer: 1\r\n", "upstream_protocol"], [`0\r\nx-pad: ${"a".repeat(70 * 1024)}\r\n\r\n`, "upstream_protocol"]] as const) {
+      const upstream = createTlsServer({ key: server.key, cert: server.ca }, socket => { socket.once("data", () => socket.end(raw(end))); socket.on("error", () => {}); });
+      await new Promise<void>(resolve => upstream.listen(0, "127.0.0.1", resolve));
+      const proxy = proxyFor({}, { connectPort: (upstream.address() as { port: number }).port }), guest = await fakeGuest(proxy);
+      const answer = await guest.fetch({ url: "https://allowed.test/" });
+      expect([end.length, answer.error?.reason ?? (new TextDecoder().decode(answer.body) === "hello" ? "ok" : "wrong body")]).toEqual([end.length, expected]);
+      proxy.close(); guest.stop(); upstream.close();
+    }
+  });
+
+  test("a frame that would pass the hard ceiling waits for room instead of breaking the session", async () => {
+    const proxy = proxyFor({});
+    await proxy.backend.open({ baudRate: 9600, dataBits: 8, stopBits: 1, parity: "none", flowControl: "none" });
+    const session = proxy.currentSession!;
+    const highWater = OUTBOUND_HARD_LIMIT - 64 * 1024;
+    await session.send(encodeFrame(FRAME.BODY, 1, new Uint8Array(highWater - 1 - 9)));
+    expect(session.queuedBytes).toBe(highWater - 1);
+    // Below the high-water mark, but it does not fit under the hard ceiling.
+    const big = encodeFrame(FRAME.HEAD, 2, new Uint8Array(65_538 - 9));
+    let sent = false;
+    const pending = session.send(big).then(() => { sent = true; });
+    await Bun.sleep(20);
+    expect([sent, session.broken, session.queuedBytes]).toEqual([false, false, highWater - 1]);
+    expect((await proxy.backend.read())!.byteLength).toBe(highWater - 1);
+    await pending;
+    expect([session.broken, session.queuedBytes]).toEqual([false, big.byteLength]);
+    proxy.close();
+  });
+
+  test("a broken session delivers nothing more, queued or not", async () => {
+    const proxy = proxyFor({});
+    await proxy.backend.open({ baudRate: 9600, dataBits: 8, stopBits: 1, parity: "none", flowControl: "none" });
+    const session = proxy.currentSession!;
+    await session.send(encodeFrame(FRAME.END, 1));
+    await session.send(encodeFrame(FRAME.END, 2));
+    expect(session.queuedBytes).toBe(18);
+    session.breakSession();
+    expect(session.queuedBytes).toBe(0);
+    expect(await proxy.backend.read()).toBeNull();
+    // A read parked before the break ends too.
+    const other = proxyFor({});
+    await other.backend.open({ baudRate: 9600, dataBits: 8, stopBits: 1, parity: "none", flowControl: "none" });
+    const parked = other.backend.read();
+    other.currentSession!.breakSession();
+    expect(await parked).toBeNull();
+    proxy.close(); other.close();
+  });
+
   test("a maximum-size frame written one byte at a time is held in one bounded buffer", async () => {
     const proxy = proxyFor({ maxRequestBytes: 1024 * 1024 });
     await proxy.backend.open({ baudRate: 9600, dataBits: 8, stopBits: 1, parity: "none", flowControl: "none" });

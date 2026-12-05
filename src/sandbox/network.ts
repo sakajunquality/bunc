@@ -322,8 +322,16 @@ async function requestUpstream(target: { url: URL; address: ResolvedAddress; met
             const size = /^([0-9a-fA-F]{1,8})(?:[ \t]*;.*)?$/.exec(line);
             if (!size) throw failed("upstream_protocol", "An upstream chunk size is malformed");
             const length = parseInt(size[1]!, 16);
-            // Trailers are not read: the connection is closed after the body.
-            if (length === 0) return;
+            if (length === 0) {
+              // The body ends only at the empty line after any trailers
+              // (RFC 9112, section 7.1); trailers are read and dropped.
+              let trailers = 0;
+              for (;;) {
+                const trailer = await reader.until("\r\n", MAX_RESPONSE_HEAD_BYTES - trailers, "chunked trailer section");
+                if (!trailer.length) return;
+                trailers += trailer.length + 2;
+              }
+            }
             if (total + length > maxBytes) throw failed("response_too_large", `The response body exceeded ${maxBytes} bytes`);
             await reader.pass(length, counted);
             if ((await reader.until("\r\n", 2, "chunk")).length !== 0) throw failed("upstream_protocol", "An upstream chunk is malformed");
@@ -445,17 +453,24 @@ class Session {
     this.proxy.count("denied", "protocol");
     this.inbound = new Uint8Array(0); this.start = this.end = 0;
     for (const exchange of this.exchanges.values()) exchange.controller.abort(failed("cancelled", "The session broke its framing"));
+    // Nothing more reaches the guest on this session: queued frames are
+    // dropped, and the host stops reading for it until the guest reopens.
+    this.outbound = []; this.outboundBytes = 0;
+    this.reader?.(null); this.reader = undefined;
+    for (const wake of this.room.splice(0)) wake();
   }
   /**
-   * Queue a frame for the guest, waiting while too many bytes are queued;
-   * the wait ends with `signal`. Small final frames (`urgent`) skip the
-   * wait, but no frame may take the queue past OUTBOUND_HARD_LIMIT: a guest
+   * Queue a frame for the guest, waiting while too many bytes are queued
+   * (OUTBOUND_HIGH_WATER or more, or too many for the frame to fit under
+   * OUTBOUND_HARD_LIMIT); the wait ends with `signal`. Small final frames
+   * (`urgent`) skip the wait, but no frame may take the queue past
+   * OUTBOUND_HARD_LIMIT: a guest
    * that stops reading while it keeps sending requests (each refused at
    * once) loses the session instead of growing host memory. A broken
    * session's frames are dropped.
    */
   async send(frame: Uint8Array, signal?: AbortSignal, urgent = false): Promise<void> {
-    while (!urgent && !this.closed && this.outboundBytes >= OUTBOUND_HIGH_WATER) {
+    while (!urgent && !this.closed && !this.broken && (this.outboundBytes >= OUTBOUND_HIGH_WATER || (this.outboundBytes > 0 && this.outboundBytes + frame.byteLength > OUTBOUND_HARD_LIMIT))) {
       if (signal?.aborted) throw signal.reason;
       let onAbort: (() => void) | undefined;
       await new Promise<void>(resolve => {
@@ -475,7 +490,7 @@ class Session {
   /** Bytes queued for the guest. Exposed for tests. */
   get queuedBytes(): number { return this.outboundBytes; }
   read(): Promise<Uint8Array | null> {
-    if (this.closed) return Promise.resolve(null);
+    if (this.closed || this.broken) return Promise.resolve(null);
     const frame = this.outbound.shift();
     if (frame) {
       this.outboundBytes -= frame.byteLength;

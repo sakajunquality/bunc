@@ -247,6 +247,10 @@ guest root, makes the device `root:65532` mode `0660` and puts it in raw mode;
 the job runs as uid and gid 65532, and no other guest process does. Each guest open of
 the port, until its last close, is one session on the host.
 
+A custom guest image needs `stty` (coreutils) for jobs with `network`: setup
+uses it to put the device in raw mode and fails the job (`setup_failed`)
+without it. Jobs without `network` do not need it.
+
 vsock was not used. The seccomp filter can see only the arguments of
 `socket()`; `connect()` takes a pointer to its address, which a classic BPF
 filter cannot read, so the filter cannot limit which vsock port a job
@@ -272,9 +276,11 @@ a convenience, not a control: every check below is made on the host, and the
 job may write to the device directly.
 
 Supported: `fetch` with the methods below, request headers, a request body of
-any type `Request` accepts (read completely first, up to `maxRequestBytes`;
-streamed request bodies are buffered, not streamed), `AbortSignal` (the
-request is cancelled on the host too), `redirect: "follow"`, `"manual"`
+any type `Request` accepts (read completely first; reading stops with
+`request_too_large` as soon as it passes `maxRequestBytes`, so an endless
+stream is not buffered; streamed request bodies are buffered, not streamed),
+`AbortSignal` (the request is cancelled on the host too, and a request still
+waiting for one of the shim's `maxConcurrent` slots fails at once), `redirect: "follow"`, `"manual"`
 (returns the 3xx response itself), and `"error"`, a streamed response body,
 and `gzip`/`deflate` response decoding when the server uses it anyway (not
 tested). Errors
@@ -348,14 +354,17 @@ For each request, in this order, before anything is sent upstream:
 - **Response**: HTTP/1.1 (or 1.0) only; malformed responses are
   `upstream_protocol`, and so is any `Transfer-Encoding` other than exactly
   `chunked` (such as `gzip, chunked`), which bunc would otherwise have to decode. The response head may be at most 64 KiB (strictly, also when the last chunk
-  read ends it). The body is
+  read ends it). A chunked body is complete only at the empty line that ends
+  its trailer section (trailers are read, up to 64 KiB, and dropped); an
+  upstream that closes before it is `upstream_protocol`. The body is
   capped at `maxResponseBytes` while it streams: a larger `Content-Length` fails
   before any body byte is sent, and a chunked or unframed body fails when it
   passes the cap (`response_too_large`; the guest may have received a prefix,
   and its body stream then errors). Hop-by-hop response headers are removed.
 - **Time**: `requestTimeoutMs` per request (`timeout`). When the program ends,
   for any reason, the proxy is closed and every request in progress is aborted
-  (`job_ended`) before the guest's processes are stopped.
+  (`job_ended`); when bunc stops the job (deadline, cancellation, output
+  limit), that happens before it kills the job's processes.
 
 Host resources per job are bounded: one frame from the guest is at most
 32 KiB of head plus `maxRequestBytes` and is collected in one growable buffer
@@ -363,12 +372,13 @@ Host resources per job are bounded: one frame from the guest is at most
 tested with a maximum-size frame written one byte at a time), a larger declared frame ends the
 session (`protocol`), and so does a session with more than `maxConcurrent + 4`
 requests open at once. Frames queued for the guest are kept under 128 KiB for
-response bodies (further body bytes wait, which also stops reading from
-upstream); final frames (end and error) skip that wait, but no frame may take
-the queue past 192 KiB: a guest that stops reading while it keeps sending
+responses (further heads and body bytes wait, which also stops reading from
+upstream, and they also wait while they would not fit under 192 KiB); final
+frames (end and error) skip that wait, but no frame may take the queue past
+192 KiB: a guest that stops reading while it keeps sending
 requests, each refused at once, loses the session (`protocol`) instead
-(tested). A broken session's input and output are dropped until the guest
-closes the port. At most `maxConcurrent` host DNS lookups run at once.
+(tested). A broken session's input and output, including frames already
+queued, are dropped until the guest closes the port. At most `maxConcurrent` host DNS lookups run at once.
 
 ### Network results
 
@@ -421,12 +431,18 @@ against a local HTTPS server: redirects re-checked per hop, every cap,
 certificate checks, cancellation, framing violations, the queue ceiling
 against a guest that never reads, lookup slots held by cancelled requests,
 IPv6 answers, `Transfer-Encoding` handling, the process-wide lookup cap, a
-frame written one byte at a time, and the strict response head cap) and guest tests in
+frame written one byte at a time, the strict response head cap, chunked
+trailer sections, a large head waiting for room, and a broken session's
+queue) and guest tests in
 `test/sandbox-unkernel.test.ts` (without `network`: no serial port, Bun's own
 `fetch` fails, `AF_VSOCK` refused; with it: allowed hosts, refused hosts,
 schemes, IP literals, private answers and redirects to them, the response and
-request-count caps, cancellation, concurrency, a malformed frame, and
-`AF_VSOCK` still refused). Verified on macOS arm64 with Bun 1.4.4 on the host
+request-count caps, cancellation, concurrency, a malformed frame, an abort
+while waiting for a shim slot, an endless request body, repeated cancel and
+reopen, a job stopped at its deadline with a request in progress, and
+`AF_VSOCK` still refused; the operator opt-in is tested without guest
+files). The order of closing the proxy and killing the job on a stop is not
+observed by a test. Verified on macOS arm64 with Bun 1.4.4 on the host
 and Bun 1.4.2 in the guest.
 
 ## Limits
