@@ -199,6 +199,14 @@ test("refuses unusable unkernel package manifests", async () => {
   expect(relative.reason!.message).toContain("must be an absolute path");
 });
 
+test("a request with network is refused unless the operator allows it, before any guest file is read", async () => {
+  // Placeholder guest paths: the refusal comes before the guest files are opened.
+  const { result } = await run("console.log(1)", { ...limits(), network: { mode: "proxy", allow: ["allowed.test"] } }, { guestImage: "/nonexistent/image", guestBun: "/nonexistent/bun" });
+  expect(result).toMatchObject({ outcome: "rejected", reason: { code: "POLICY_DENIED" }, cleanup: "not_needed" });
+  expect(result.reason!.message).toContain("--allow-network");
+  expect(result.network).toBeUndefined();
+});
+
 describe.skipIf(!assets)("unkernel guest", () => {
   test("runs the example request as real Bun and collects its artifacts", async () => {
     const resultDir = join(await directory(), "job");
@@ -441,10 +449,46 @@ describe.skipIf(!assets)("unkernel guest", () => {
       expect(result.network).toMatchObject({ requests: 2, responses: 2, denied: { protocol: 1, request_limit: 1 } });
     }, 90_000);
 
-    test("a request with network is refused unless the operator allows it", async () => {
-      const { result } = await run("console.log(1)", { ...limits(), network: { mode: "proxy", allow: ["allowed.test"] } });
-      expect(result).toMatchObject({ outcome: "rejected", reason: { code: "POLICY_DENIED" }, cleanup: "not_needed" });
-      expect(result.network).toBeUndefined();
+    test("the shim: an abort ends a wait for a slot, a stream body stops at the cap, and reopening after a cancel is clean", async () => {
+      const code = `
+        ${reasonOf}
+        const out = {};
+        // maxConcurrent 1: the slow request holds the only slot.
+        const slow = reasonOf("https://allowed.test/slow?n=4000");
+        await Bun.sleep(200);
+        const waitStarted = performance.now();
+        out.waiting = await reasonOf("https://allowed.test/echo", { signal: AbortSignal.timeout(200) });
+        out.waitedShort = performance.now() - waitStarted < 2000;
+        out.slow = await slow;
+        // An endless body fails at maxRequestBytes instead of being buffered whole.
+        const endless = new ReadableStream({ pull(controller) { controller.enqueue(new Uint8Array(16384)); } });
+        out.stream = await reasonOf("https://allowed.test/echo", { method: "POST", body: endless, duplex: "half" });
+        // Each cancel closes the device; the next request opens it again.
+        out.reopen = [];
+        for (let index = 0; index < 8; index++) {
+          await reasonOf("https://allowed.test/slow?n=2000", { signal: AbortSignal.timeout(20 + index * 10) });
+          out.reopen.push(await reasonOf("https://allowed.test/echo"));
+        }
+        console.log(JSON.stringify(out));`;
+      const network = { mode: "proxy" as const, allow: ["allowed.test"], maxConcurrent: 1, maxRequests: 64 };
+      const { result, stdout, stderr } = await run(code, { ...limits(30_000), network }, { allowNetwork: true, hooks: hooks() });
+      expect([result.outcome, stderr]).toEqual(["succeeded", ""]);
+      expect(JSON.parse(stdout)).toEqual({ waiting: "TimeoutError", waitedShort: true, slow: "ok 200", stream: "request_too_large", reopen: Array(8).fill("ok 200") });
+      // The aborted waiter and the endless body never reached the host: at most
+      // the slow request, 8 cancelled ones (a cancel before the frame is sent
+      // sends nothing), and 8 echoes.
+      expect(result.network!.requests).toBeGreaterThanOrEqual(9);
+      expect(result.network!.requests).toBeLessThanOrEqual(17);
+      expect(result.network!.requestBytes).toBe(0);
+    }, 90_000);
+
+    test("a job stopped at its deadline ends its network requests", async () => {
+      const code = `await fetch("https://allowed.test/slow?n=20000"); console.log("unreachable");`;
+      const network = { mode: "proxy" as const, allow: ["allowed.test"] };
+      const { result, stdout } = await run(code, { ...limits(3_000), network: { ...network, requestTimeoutMs: 30_000 } }, { allowNetwork: true, hooks: hooks() });
+      expect(result).toMatchObject({ outcome: "timed_out", reason: { code: "DEADLINE" } });
+      expect(stdout).toBe("");
+      expect(result.network).toMatchObject({ requests: 1, responses: 0, failed: { job_ended: 1 } });
     }, 60_000);
   });
 

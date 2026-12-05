@@ -19,7 +19,7 @@ export const UNKERNEL_VERSION = "0.3.0-261202-b033dc7";
  * Must change whenever the guest layout, the in-guest setup or run scripts,
  * or the limit semantics of this backend change.
  */
-export const UNKERNEL_SHIM_REVISION = "bunc-unkernel-shim-5";
+export const UNKERNEL_SHIM_REVISION = "bunc-unkernel-shim-6";
 
 /** Accepted sizes of the operator-supplied guest files, which are read into memory per job. */
 export const GUEST_IMAGE_BYTES = Object.freeze({ min: 1024 * 1024, max: 512 * 1024 * 1024 });
@@ -697,12 +697,13 @@ async function runJob(options: RunUnkernelJobOptions, hooks: UnkernelTestHooks):
     executionStarted = performance.now();
 
     let sessionEnded = false, stopping = false, lostTimer: ReturnType<typeof setTimeout> | undefined;
-    // Stop the job's processes: SIGKILL to the program at once, then the
-    // whole job cgroup. The watchdog is armed before any guest call, so a
+    // Stop the job's processes: end its network requests, SIGKILL to the
+    // program at once, then the whole job cgroup. The watchdog is armed before any guest call, so a
     // guest that does not answer cannot delay stopping the kernel.
     stopJob = () => {
       if (stopping) return;
       stopping = true;
+      proxy?.close();
       try { subprocess.kill("SIGKILL"); } catch { /* Already ended. */ }
       if (killRetired.signal.aborted) return;
       if (!sessionEnded) lostTimer = setTimeout(() => { if (!sessionEnded) stopKernel(`the job did not end within ${jobLimits.finalizationTimeoutMs} ms of being killed`); }, jobLimits.finalizationTimeoutMs);
