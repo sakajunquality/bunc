@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { mkdir, open, rm } from "node:fs/promises";
 import { join } from "node:path";
-import { readRequest, SandboxError, validateRelativePath, validateRequest, type Artifact, type JobRequest, type JobResult } from "./contract.ts";
+import { NETWORK_UNSUPPORTED, readRequest, SandboxError, validateRelativePath, validateRequest, type Artifact, type JobRequest, type JobResult } from "./contract.ts";
 import { DEFAULT_SANDBOX_POLICY, resolveLimits, validatePolicy, type EffectiveLimits, type SandboxPolicy } from "./policy.ts";
 import { writeExclusive } from "./files.ts";
 import { readOperatorJSON } from "./operator.ts";
@@ -84,7 +84,7 @@ export interface AdmittedJob {
  * timed from admission (`started`). Until the operator policy is known, the
  * v1 maximum bounds it: a policy may only lower that value.
  */
-export async function admitJob(options: { request: string | JobRequest; policy?: string }, result: JobResult, started: number): Promise<AdmittedJob> {
+export async function admitJob(options: { request: string | JobRequest; policy?: string }, result: JobResult, started: number, backend: { network: boolean }): Promise<AdmittedJob> {
   const setupExpired = () => new SandboxError("SETUP_TIMEOUT", "Sandbox setup exceeded its deadline");
   let setupDeadline = started + DEFAULT_SANDBOX_POLICY.fixed.setupTimeoutMs;
   const beforeSetupDeadline = async <T>(work: Promise<T>): Promise<T> => {
@@ -98,6 +98,7 @@ export async function admitJob(options: { request: string | JobRequest; policy?:
   if (performance.now() >= setupDeadline) throw setupExpired();
   const request = typeof options.request === "string" ? await beforeSetupDeadline(readRequest(options.request, policy.fixed.requestBytes)) : validateRequest(options.request);
   if (typeof options.request !== "string" && Buffer.byteLength(JSON.stringify(request)) > policy.fixed.requestBytes) throw new SandboxError("POLICY_DENIED", "Encoded request exceeds the operator policy");
+  if (request.network && !backend.network) throw new SandboxError("INVALID_REQUEST", NETWORK_UNSUPPORTED);
   const limits = resolveLimits(request, policy); result.effectiveLimits = limits; result.policyDigest = digestJSON(policy);
   setupDeadline = Math.min(setupDeadline, started + limits.setupTimeoutMs);
   if (performance.now() >= setupDeadline) throw setupExpired();

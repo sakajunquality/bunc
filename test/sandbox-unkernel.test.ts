@@ -1,10 +1,11 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { mkdir, mkdtemp, readdir, readFile, rm, symlink, truncate, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { sandboxCli } from "../src/sandbox/cli.ts";
 import { validateJobResult, type JobRequest } from "../src/sandbox/contract.ts";
 import { createUnkernelRunner } from "../src/sandbox/sdk.ts";
+import { opensslAvailable, startHttpsServer, type TestHttpsServer } from "./support/https-server.ts";
 import { loadGuestFileForTesting, readGuestFile, runUnkernelJob, runUnkernelJobWithTestHooks, UNKERNEL_SHIM_REVISION, UNKERNEL_VERSION, unkernelEnvironmentDescriptor, unkernelEnvironmentDigest } from "../src/sandbox/unkernel.ts";
 
 // Jobs that boot a guest need local guest files. Fetch them with
@@ -21,9 +22,9 @@ async function directory() { const path = await mkdtemp(join(tmpdir(), "bunc-unk
 const limits = (timeoutMs = 10_000, extra: Partial<NonNullable<JobRequest["limits"]>> = {}) => ({ limits: { timeoutMs, memoryMiB: 256, stdioBytes: 65_536, ...extra } });
 
 type Hooks = Parameters<typeof runUnkernelJobWithTestHooks>[1];
-async function run(code: string, extra: Partial<JobRequest> = {}, options: { signal?: AbortSignal; guestImage?: string; guestBun?: string; hooks?: Hooks } = {}) {
+async function run(code: string, extra: Partial<JobRequest> = {}, options: { signal?: AbortSignal; guestImage?: string; guestBun?: string; hooks?: Hooks; allowNetwork?: boolean } = {}) {
   const resultDir = join(await directory(), "job");
-  const result = await runUnkernelJobWithTestHooks({ request: { schemaVersion: 1, code, ...extra }, resultDir, guestImage: options.guestImage ?? guestImage!, guestBun: options.guestBun ?? guestBun!, signal: options.signal }, options.hooks ?? {});
+  const result = await runUnkernelJobWithTestHooks({ request: { schemaVersion: 1, code, ...extra }, resultDir, guestImage: options.guestImage ?? guestImage!, guestBun: options.guestBun ?? guestBun!, signal: options.signal, allowNetwork: options.allowNetwork }, options.hooks ?? {});
   expect(validateJobResult(JSON.parse(await readFile(join(resultDir, "result.json"), "utf8")))).toEqual(result);
   const stdout = await readFile(join(resultDir, "stdout.bin"), "utf8"), stderr = await readFile(join(resultDir, "stderr.bin"), "utf8");
   return { result, resultDir, stdout, stderr };
@@ -349,6 +350,103 @@ describe.skipIf(!assets)("unkernel guest", () => {
     // 97 is EAFNOSUPPORT.
     expect(JSON.parse(stdout)).toEqual({ vsock: 97, unix: "opened", seccomp: true, noNewPrivs: true });
   }, 60_000);
+
+  test("without request.network there is no serial port, fetch is Bun's own, and it fails", async () => {
+    const code = `
+      import { existsSync } from "node:fs";
+      let https;
+      try { await fetch("https://example.com/", { signal: AbortSignal.timeout(3000) }); https = "reachable"; } catch (error) { https = "failed"; }
+      console.log(JSON.stringify({ serial: existsSync("/dev/ttyACM0"), shim: existsSync("/opt/bunc/network-shim.mjs"), native: String(fetch).includes("[native code]"), https }));`;
+    const { result, stdout } = await run(code, limits());
+    expect(result.outcome).toBe("succeeded");
+    expect(result.network).toBeUndefined();
+    expect(JSON.parse(stdout)).toEqual({ serial: false, shim: false, native: true, https: "failed" });
+  }, 60_000);
+
+  describe.skipIf(!opensslAvailable)("network proxy", () => {
+    let server: TestHttpsServer;
+    beforeAll(async () => { server = await startHttpsServer(); });
+    afterAll(() => server?.stop());
+    // allowed.test and its subdomains resolve to the local test server, which
+    // the hooks trust; private.allowed.test resolves to a private address.
+    const hooks = (): Hooks => ({ network: {
+      resolve: async hostname => [{ address: hostname.startsWith("private.") ? "10.0.0.7" : "127.0.0.1", family: 4 }],
+      trustedAddresses: ["127.0.0.1"], connectPort: server.port, ca: server.ca,
+    } });
+    const reasonOf = `const reasonOf = async (url, init) => { try { const response = await fetch(url, init); await response.arrayBuffer(); return "ok " + response.status; } catch (error) { return error.cause?.reason ?? error.name; } };`;
+
+    test("allowed hosts work through the shim; refusals and caps reach the guest and result.json", async () => {
+      const code = `
+        import { dlopen, read } from "bun:ffi";
+        import { statSync } from "node:fs";
+        ${reasonOf}
+        const out = {};
+        const echo = await fetch("https://allowed.test/echo", { method: "POST", body: "hi", headers: { "x-a": "1", host: "evil.example" } });
+        out.echo = { status: echo.status, url: echo.url, ...(({ method, host, body }) => ({ method, host, body }))(await echo.json()) };
+        out.big = (await (await fetch("https://api.allowed.test/bytes?n=200000")).arrayBuffer()).byteLength;
+        // An aborted request frees its slot on both sides at once.
+        out.aborted = await reasonOf("https://allowed.test/slow?n=3000", { signal: AbortSignal.timeout(300) });
+        out.concurrent = await Promise.all([1, 2, 3].map(() => fetch("https://allowed.test/echo").then(response => response.status)));
+        out.denied = await reasonOf("https://denied.example/");
+        out.http = await reasonOf("http://allowed.test/");
+        out.literal = await reasonOf("https://127.0.0.1/");
+        out.private = await reasonOf("https://private.allowed.test/");
+        out.redirectPrivate = await reasonOf("https://allowed.test/redirect?to=" + encodeURIComponent("https://private.allowed.test/"));
+        out.tooLarge = await reasonOf("https://allowed.test/bytes?n=300000");
+        const toEcho = "https://allowed.test/redirect?to=" + encodeURIComponent("https://allowed.test/echo");
+        out.redirectManual = (await fetch(toEcho, { redirect: "manual" })).status;
+        out.redirectError = await reasonOf(toEcho, { redirect: "error" });
+        const device = statSync("/dev/ttyACM0");
+        out.device = { mode: (device.mode & 0o777).toString(8), uid: device.uid, gid: device.gid };
+        const libc = dlopen("libc.so.6", { socket: { args: ["i32", "i32", "i32"], returns: "i32" }, __errno_location: { args: [], returns: "ptr" } });
+        out.vsock = libc.symbols.socket(40, 1, 0) >= 0 ? "opened" : read.i32(libc.symbols.__errno_location());
+        console.log(JSON.stringify(out));`;
+      const network = { mode: "proxy" as const, allow: ["allowed.test", "*.allowed.test"], maxResponseBytes: 256 * 1024 };
+      const { result, stdout, stderr } = await run(code, { ...limits(30_000), network }, { allowNetwork: true, hooks: hooks() });
+      expect([result.outcome, stderr]).toEqual(["succeeded", ""]);
+      expect(JSON.parse(stdout)).toEqual({
+        echo: { status: 200, url: "https://allowed.test/echo", method: "POST", host: "allowed.test", body: "hi" },
+        big: 200_000, concurrent: [200, 200, 200],
+        denied: "host_not_allowed", http: "scheme", literal: "ip_literal", private: "address_not_public", redirectPrivate: "address_not_public",
+        tooLarge: "response_too_large", aborted: "TimeoutError", redirectManual: 302, redirectError: "TypeError",
+        device: { mode: "660", uid: 0, gid: 65532 },
+        // The proxy uses a serial port, not vsock: AF_VSOCK stays refused (EAFNOSUPPORT).
+        vsock: 97,
+      });
+      expect(result.network).toMatchObject({
+        mode: "proxy", allow: ["allowed.test", "*.allowed.test"],
+        limits: { maxRequests: 16, maxRequestBytes: 65536, maxResponseBytes: 262144, requestTimeoutMs: 10000, maxConcurrent: 2 },
+        // echo, big, aborted, 3 concurrent, private, redirect (2 hops), tooLarge, manual, error
+        requests: 12, requestBytes: 2,
+        denied: { host_not_allowed: 1, scheme: 1, ip_literal: 1, address_not_public: 2 },
+        failed: { response_too_large: 1, cancelled: 1 },
+      });
+      expect(JSON.stringify(result.network)).not.toContain("/echo");
+    }, 90_000);
+
+    test("the request count cap holds, and a malformed frame only ends that session", async () => {
+      const code = `
+        import { closeSync, openSync, writeSync } from "node:fs";
+        ${reasonOf}
+        const fd = openSync("/dev/ttyACM0", "r+");
+        writeSync(fd, new Uint8Array([0x7f, 0xff, 0xff, 0xff, 1, 0, 0, 0, 1]));
+        closeSync(fd);
+        const results = [];
+        for (let index = 0; index < 3; index++) results.push(await reasonOf("https://allowed.test/echo"));
+        console.log(JSON.stringify(results));`;
+      const network = { mode: "proxy" as const, allow: ["allowed.test"], maxRequests: 2 };
+      const { result, stdout } = await run(code, { ...limits(30_000), network }, { allowNetwork: true, hooks: hooks() });
+      expect(result.outcome).toBe("succeeded");
+      expect(JSON.parse(stdout)).toEqual(["ok 200", "ok 200", "request_limit"]);
+      expect(result.network).toMatchObject({ requests: 2, responses: 2, denied: { protocol: 1, request_limit: 1 } });
+    }, 90_000);
+
+    test("a request with network is refused unless the operator allows it", async () => {
+      const { result } = await run("console.log(1)", { ...limits(), network: { mode: "proxy", allow: ["allowed.test"] } });
+      expect(result).toMatchObject({ outcome: "rejected", reason: { code: "POLICY_DENIED" }, cleanup: "not_needed" });
+      expect(result.network).toBeUndefined();
+    }, 60_000);
+  });
 
   test("scratch inodes and open files are bounded", async () => {
     const code = `

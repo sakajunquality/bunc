@@ -15,7 +15,7 @@ export const sandboxHelp = `Usage:
   bunc sandbox prepare --experimental-sandbox --layout PATH --environment FILE [--state-root PATH]
   bunc sandbox run --experimental-sandbox --environment FILE --request FILE --result-dir PATH [--policy FILE] [--state-root PATH] [--cgroup-parent PATH]
   bunc sandbox run --experimental-sandbox --backend wasm --request FILE --result-dir PATH [--policy FILE]
-  bunc sandbox run --experimental-sandbox --backend unkernel --request FILE --result-dir PATH [--policy FILE] --guest-image FILE --guest-bun FILE [--unkernel-package DIR]
+  bunc sandbox run --experimental-sandbox --backend unkernel --request FILE --result-dir PATH [--policy FILE] --guest-image FILE --guest-bun FILE [--unkernel-package DIR] [--allow-network]
   bunc sandbox gc --experimental-sandbox [--state-root PATH] [--cgroup-parent PATH]
   bunc sandbox cache --experimental-sandbox [--state-root PATH] [--remove KEY]
 
@@ -30,6 +30,8 @@ pre-release unkernel package) in-process and runs real Bun from the operator's l
 --guest-image and --guest-bun files. unkernel is loaded from node_modules of bunc's installation root,
 or only from an absolute --unkernel-package DIR (never from the working directory). Tested on macOS arm64
 only; not an isolation boundary.
+--allow-network (unkernel only, experimental) lets requests use request.network: HTTPS to
+allowlisted hosts through a proxy in the bunc process. Without it such requests are rejected.
 `;
 
 /** CLI exit status shared by every backend; the SDK checks the same mapping. */
@@ -39,7 +41,7 @@ export function resultExitCode(result: JobResult): number {
   return ["failed", "timed_out", "cancelled", "resource_exhausted"].includes(result.outcome) ? 1 : 2;
 }
 
-type InProcessValues = { request?: string; "result-dir"?: string; policy?: string; "guest-image"?: string; "guest-bun"?: string; "unkernel-package"?: string };
+type InProcessValues = { request?: string; "result-dir"?: string; policy?: string; "guest-image"?: string; "guest-bun"?: string; "unkernel-package"?: string; "allow-network"?: boolean };
 
 async function runInProcessCli(backend: "wasm" | "unkernel", values: InProcessValues): Promise<number> {
   if (!values.request || !values["result-dir"]) throw new Error(`run --backend ${backend} requires --request and --result-dir`);
@@ -55,7 +57,7 @@ async function runInProcessCli(backend: "wasm" | "unkernel", values: InProcessVa
       policy: values.policy ? resolve(values.policy) : undefined, signal: controller.signal };
     const result = backend === "wasm"
       ? await (await import("./wasm.ts")).runWasmJob(common)
-      : await (await import("./unkernel.ts")).runUnkernelJob({ ...common, guestImage: resolve(values["guest-image"]!), guestBun: resolve(values["guest-bun"]!), unkernelPackage });
+      : await (await import("./unkernel.ts")).runUnkernelJob({ ...common, guestImage: resolve(values["guest-image"]!), guestBun: resolve(values["guest-bun"]!), unkernelPackage, allowNetwork: values["allow-network"] === true });
     console.log(JSON.stringify(result));
     return resultExitCode(result);
   } finally { process.off("SIGTERM", cancel); process.off("SIGINT", cancel); }
@@ -90,10 +92,11 @@ export async function sandboxCli(args: string[], privateMount = false): Promise<
     "state-root": { type: "string" }, "cgroup-parent": { type: "string" },
     remove: { type: "string", multiple: true }, backend: { type: "string" },
     "guest-image": { type: "string" }, "guest-bun": { type: "string" }, "unkernel-package": { type: "string" },
+    "allow-network": { type: "boolean" },
   } });
   if (!values["experimental-sandbox"]) throw new Error("Sandbox commands require --experimental-sandbox; use only in a disposable Linux laboratory");
   if (values.backend !== "unkernel") {
-    const unkernelOnly = (["guest-image", "guest-bun", "unkernel-package"] as const).filter(name => values[name] !== undefined);
+    const unkernelOnly = (["guest-image", "guest-bun", "unkernel-package", "allow-network"] as const).filter(name => values[name] !== undefined);
     if (unkernelOnly.length) throw new Error(`--${unkernelOnly.join(", --")} requires --backend unkernel`);
   }
   if (values.backend !== undefined && values.backend !== "linux") {

@@ -150,6 +150,10 @@ A request has `schemaVersion: 1`, `code`, optional `inputs`, and optional `limit
 Each input has a relative `path`, `encoding` (`utf8` or canonical `base64`), and
 `data`. Unknown fields, unsafe paths, path conflicts, malformed encodings, and
 requests exceeding policy are rejected. The source is staged as `/code/main.ts`.
+The optional `network` field (an experimental HTTPS proxy) is accepted only by
+the [unkernel backend](SANDBOX_UNKERNEL.md#network-proxy) with the operator's
+`--allow-network`; this backend and the wasm backend reject a request that has
+it (`rejected`/`INVALID_REQUEST`) rather than ignore it.
 
 | Limit | Default | Caller maximum |
 | --- | --- | --- |

@@ -124,12 +124,14 @@ mkdir -m 700 /absolute/results
 bunc sandbox run --experimental-sandbox --backend unkernel \
   --request /path/to/request.json --result-dir /absolute/results/job-001 \
   --guest-image /trusted/debian.erofs --guest-bun /trusted/bun-linux-aarch64/bun \
-  [--policy /trusted/policy.json] [--unkernel-package /trusted/node_modules/unkernel]
+  [--policy /trusted/policy.json] [--unkernel-package /trusted/node_modules/unkernel] \
+  [--allow-network]
 ```
 
 `--environment`, `--state-root`, `--cgroup-parent`, `--layout`, and `--remove`
-are refused with this backend, and `--guest-image`/`--guest-bun` are refused
-with every other backend. The result parent has the same requirements as for
+are refused with this backend, and `--guest-image`/`--guest-bun`/`--allow-network`
+are refused with every other backend. `--allow-network` (SDK: `allowNetwork`)
+lets requests use the experimental [network proxy](#network-proxy). The result parent has the same requirements as for
 the other backends, and CLI exit codes are identical.
 
 From Bun code, `createUnkernelRunner` in `src/sandbox/sdk.ts` has the same
@@ -152,14 +154,16 @@ See [`examples/execute/run-unkernel.ts`](../examples/execute/run-unkernel.ts).
 
 Each job gets a new kernel instance with its own memory; nothing is shared
 between jobs. The kernel has no network device (the guest has only `lo`), one
-CPU, and three read-only host file systems served by unkernel over 9p on
-vsock:
+CPU, no serial port unless the request uses the [network proxy](#network-proxy)
+(setup fails if one exists without it), and three read-only host file systems
+served by unkernel over 9p on vsock:
 
 | Path | Access |
 | --- | --- |
 | `/code` | Read-only: `main.ts` (the request code), an empty `bunfig.toml`, an empty `node_modules/` |
 | `/input` | Read-only, populated from `request.inputs` |
 | `/opt/bunc/bun` | Read-only guest Bun executable |
+| `/opt/bunc/network-shim.mjs`, `/opt/bunc/network.json` | Read-only, only for jobs with `network`: the fetch shim and its limits |
 | `/work` | Read-write scratch, the working directory |
 | `/output` | Read-write scratch; files become artifacts |
 | `/home/sandbox` | Read-write scratch, `HOME` |
@@ -192,6 +196,238 @@ any number of vsock connections to unkernel's host-side listeners, such as the
 connection can hold up to 256 KiB of host memory, so a job could use host
 memory far beyond `memoryBytes`. Guest root, which bunc uses for setup and
 collection, is not filtered.
+
+## Network proxy
+
+Experimental and off by default. A request may ask for outbound HTTPS with a
+`network` field; the guest still gets no network interface. Requests are sent
+as framed messages over one guest serial port to a proxy in the bunc process
+(`src/sandbox/network.ts`), which checks each one and makes the HTTPS request
+itself. Without `network` in the request, the job runs exactly as before: no
+serial port, Bun's own `fetch` (which fails: there is no route), and
+`AF_VSOCK` refused.
+
+The operator must opt in: without `--allow-network` (SDK and `runUnkernelJob`:
+`allowNetwork: true`), a request with `network` is `rejected`/`POLICY_DENIED`.
+The opt-in is all or nothing; the operator policy has no network settings, so
+an operator who enables it accepts any allowlist a request names. The Linux
+and wasm backends reject `network` (`rejected`/`INVALID_REQUEST`) instead of
+ignoring it.
+
+```json
+{
+  "schemaVersion": 1,
+  "code": "const r = await fetch('https://api.example.com/v1/items'); console.log(r.status, (await r.json()).length);",
+  "network": {
+    "mode": "proxy",
+    "allow": ["api.example.com", "*.cdn.example.net"],
+    "maxRequests": 8,
+    "maxResponseBytes": 2097152
+  }
+}
+```
+
+| Field | Default | Maximum | Meaning |
+| --- | --- | --- | --- |
+| `mode` | | | Must be `"proxy"` |
+| `allow` | | 32 entries | Host names (`api.example.com`) or subdomain wildcards (`*.example.com`, which matches `a.example.com` and `a.b.example.com` but not `example.com`). Entries are IDNA-converted to ASCII and lowercased. IP addresses, single-label names (`localhost`), ports, trailing dots, and wildcards over fewer than two labels (`*.com`) are refused. bunc does not know public suffixes: `*.co.uk` is accepted |
+| `maxRequests` | 16 | 256 | Upstream requests for the whole job; every redirect hop counts |
+| `maxRequestBytes` | 64 KiB | 1 MiB | Request body bytes per request |
+| `maxResponseBytes` | 1 MiB | 8 MiB | Response body bytes per upstream response, as received |
+| `requestTimeoutMs` | 10,000 | 60,000 | Wall time per request, from admission to the last body byte, redirects included |
+| `maxConcurrent` | 2 | 4 | Requests in progress at once |
+
+Unknown fields and values out of range make the request `rejected`/`INVALID_REQUEST`.
+
+### Transport
+
+The channel is one kwserial port, `/dev/ttyACM0`, which unkernel creates only
+when bunc passes it a serial backend (only for jobs with `network`). Setup, as
+guest root, makes the device `root:65532` mode `0660` and puts it in raw mode;
+the job runs as uid and gid 65532, and no other guest process does. Each guest open of
+the port, until its last close, is one session on the host.
+
+vsock was not used. The seccomp filter can see only the arguments of
+`socket()`; `connect()` takes a pointer to its address, which a classic BPF
+filter cannot read, so the filter cannot limit which vsock port a job
+connects to. Allowing `AF_VSOCK` would again expose every host-side vsock
+listener, including the 9p servers behind the read-only mounts that motivated
+the filter (see [Trust notes](#trust-notes)), and unkernel's host commands
+(`commands`) use vsock too. A 9p file used as a channel was not used either:
+the guest caches 9p metadata for up to a second. A serial port needs no
+seccomp change: `AF_VSOCK` stays refused with or without `network` (tested).
+unkernel's serial host flow-controls the port in both directions: it asks bunc
+for more bytes for the guest only while less than 64 KiB is unread there, and
+passes guest writes to bunc one at a time.
+
+### Guest side
+
+bunc writes a small shim to `/opt/bunc/network-shim.mjs` (read-only) and runs
+Bun with `--preload` for it. The shim replaces `globalThis.fetch` with a
+function that sends each request (method, URL, headers, buffered body) as one
+frame and returns a real `Response` whose body streams as frames arrive. It
+opens the device only while requests are in progress, so the program exits as
+usual. `data:`, `blob:`, and `file:` URLs go to Bun's own `fetch`. The shim is
+a convenience, not a control: every check below is made on the host, and the
+job may write to the device directly.
+
+Supported: `fetch` with the methods below, request headers, a request body of
+any type `Request` accepts (read completely first, up to `maxRequestBytes`;
+streamed request bodies are buffered, not streamed), `AbortSignal` (the
+request is cancelled on the host too), `redirect: "follow"`, `"manual"`
+(returns the 3xx response itself), and `"error"`, a streamed response body,
+and `gzip`/`deflate` response decoding when the server uses it anyway (not
+tested). Errors
+are `TypeError("fetch failed: ...")` with `cause.reason` set to the reason
+recorded in the result (for example `host_not_allowed`).
+
+Not supported (these fail as they do without `network`): `Bun.fetch` and every
+other networking API (`node:http`, `node:https`, `node:net`, `node:tls`,
+`Bun.connect`, `WebSocket`, `EventSource`, raw sockets, UDP, DNS lookups in
+the guest), Bun's `fetch` extensions (`proxy`, `unix`, `tls`, `verbose`),
+cookies (there is no cookie jar; `Cookie` headers set by the program are
+sent), HTTP/2, request trailers, upgrades, and `Expect: 100-continue`.
+
+### What the host enforces
+
+For each request, in this order, before anything is sent upstream:
+
+- **Concurrency**: at most `maxConcurrent` requests in progress
+  (`concurrency_limit`). A cancelled request frees its slot at once.
+- **Method**: `GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE`, or `OPTIONS`
+  (`method`; `CONNECT` and `TRACE` are refused).
+- **Headers**: at most 64 headers and 16 KiB; names must be HTTP tokens and
+  values must not contain CR, LF, or NUL (`header`). `Host`, `Connection`,
+  `Keep-Alive`, `TE`, `Trailer`, `Transfer-Encoding`, `Upgrade`,
+  `Content-Length`, `Expect`, `Accept-Encoding`, `HTTP2-Settings`, and every
+  `Proxy-*` header are removed; bunc sets `Host`, `Content-Length`,
+  `Accept-Encoding: identity`, and `Connection: close` itself.
+- **Body**: at most `maxRequestBytes` (`request_too_large`); none for `GET`
+  and `HEAD`.
+- **URL**, parsed with the WHATWG URL parser (which applies IDNA, lowercases
+  the host, and turns numeric host forms such as `0x7f.1` or `2130706433` into
+  IPv4 literals): `https:` only (`scheme`), port 443 only (`port`), no user
+  name or password (`credentials`), no IPv4 or IPv6 literal (`ip_literal`),
+  and a host name that matches `allow` exactly or as a subdomain of a
+  wildcard entry (`host_not_allowed`).
+- **Count**: at most `maxRequests` upstream requests per job
+  (`request_limit`), counted before DNS resolution.
+- **DNS**, resolved on the host with the system resolver (`getaddrinfo`, IPv4
+  addresses only, all of them). At most `maxConcurrent` lookups run at once
+  per job, and a lookup keeps its slot until it settles, even when its
+  request was cancelled or timed out, or its job ended (an OS lookup cannot be
+  interrupted). Across all jobs in one bunc process at most 16 lookups may be
+  unsettled; when that is reached, a new lookup fails at once
+  (`lookup_limit`) instead of queueing, so a long-lived SDK process cannot
+  pile up hung lookups. Every address
+  must be IPv4 (`address_not_ipv4`) and public (`address_not_public`).
+  **IPv6 upstreams are refused** until they can be tested: a NAT64 network may
+  use its own translation prefix (RFC 6052), so a public-looking IPv6 address
+  can lead to a private IPv4 one, which a static table cannot detect. The
+  IPv6 classification below is kept as a second check. Refused IPv4 addresses
+  are unspecified, loopback, RFC 1918 private, CGNAT (100.64/10, which
+  includes 100.100.100.200), link-local (169.254/16, which includes
+  169.254.169.254), multicast, documentation, benchmarking, and reserved IPv4
+  ranges; the IPv6 classifier also refuses unspecified, loopback, unique-local (fc00::/7, which
+  includes fd00:ec2::254), link-local, site-local, multicast, documentation,
+  Teredo and other 2001::/23 assignments, discard, anything outside
+  2000::/3, and IPv4-mapped, IPv4-translated, IPv4-compatible, NAT64
+  (64:ff9b::/96, 64:ff9b:1::/48), and 6to4 (2002::/16) forms of refused IPv4
+  addresses. A failed lookup is `dns`.
+- **Connection**: TCP to the first vetted address only, port 443, then TLS
+  1.2 or later with SNI set to the host name and the certificate verified
+  against that name and Bun's default CA store (`tls` on failure). Resolving
+  once and connecting to that address prevents DNS rebinding between the
+  check and the connection. No proxy environment variable is consulted.
+- **Redirects** (with `redirect: "follow"`): 301, 302, 303, 307, and 308 with a
+  `Location` are followed by bunc, at most 5 hops (`redirect_limit`). Every
+  hop goes through the URL, count, DNS, and TLS checks again, so a redirect to
+  a private address or another host is refused like a direct request. 303,
+  and 301/302 after `POST`, become `GET` without a body; `Authorization` and
+  `Cookie` are dropped when the origin changes.
+- **Response**: HTTP/1.1 (or 1.0) only; malformed responses are
+  `upstream_protocol`, and so is any `Transfer-Encoding` other than exactly
+  `chunked` (such as `gzip, chunked`), which bunc would otherwise have to decode. The response head may be at most 64 KiB (strictly, also when the last chunk
+  read ends it). The body is
+  capped at `maxResponseBytes` while it streams: a larger `Content-Length` fails
+  before any body byte is sent, and a chunked or unframed body fails when it
+  passes the cap (`response_too_large`; the guest may have received a prefix,
+  and its body stream then errors). Hop-by-hop response headers are removed.
+- **Time**: `requestTimeoutMs` per request (`timeout`). When the program ends,
+  for any reason, the proxy is closed and every request in progress is aborted
+  (`job_ended`) before the guest's processes are stopped.
+
+Host resources per job are bounded: one frame from the guest is at most
+32 KiB of head plus `maxRequestBytes` and is collected in one growable buffer
+(memory proportional to the bytes held, however small the guest's writes;
+tested with a maximum-size frame written one byte at a time), a larger declared frame ends the
+session (`protocol`), and so does a session with more than `maxConcurrent + 4`
+requests open at once. Frames queued for the guest are kept under 128 KiB for
+response bodies (further body bytes wait, which also stops reading from
+upstream); final frames (end and error) skip that wait, but no frame may take
+the queue past 192 KiB: a guest that stops reading while it keeps sending
+requests, each refused at once, loses the session (`protocol`) instead
+(tested). A broken session's input and output are dropped until the guest
+closes the port. At most `maxConcurrent` host DNS lookups run at once.
+
+### Network results
+
+A job with `network` has a `network` object in `result.json` (validated by
+`validateJobResult`; jobs without it have no such field): `mode`, the
+normalized `allow` list, the effective `limits`, and counters: `requests`
+(upstream requests started, each hop counted), `responses` (upstream response
+heads received), `requestBytes` (body bytes the upstream connection accepted,
+counted whether or not a response followed) and `responseBytes` (body bytes
+received upstream), and `denied` and `failed`, which count refusals and
+failures by the reason names above (`denied`: `scheme`, `port`,
+`credentials`, `ip_literal`, `host_not_allowed`, `method`, `header`,
+`request_too_large`, `request_limit`, `concurrency_limit`,
+`address_not_public`, `address_not_ipv4`, `redirect_limit`, `redirect_invalid`, `protocol`;
+`failed`: `dns`, `lookup_limit`, `connect`, `tls`, `timeout`, `upstream_protocol`,
+`response_too_large`, `cancelled`, `job_ended`). It records no URLs, host
+names beyond the allowlist, headers, or bodies. The validator also refuses
+records that the proxy cannot produce: more responses than requests, more
+requests than `maxRequests`, duplicate allowlist entries, or byte counts above
+the per-request caps. Older bunc versions reject a result with this field.
+
+### What this does not provide
+
+- **Not an isolation boundary**, like the rest of this backend. The proxy
+  parses guest frames and upstream HTTP responses in the bunc process.
+- **Not a data-loss control.** A job can send anything it can compute to an
+  allowed host, in URLs, headers, or bodies, and the request comes from the
+  host's network address.
+- **Name-based only.** The allowlist names hosts; whoever controls DNS for an
+  allowed name chooses the (public) address. Only the address classes above
+  are refused; a public address inside the host's own network (for example a
+  firewall rule that trusts the host) is reachable if an allowed name resolves
+  to it.
+- **Host resolver.** DNS goes to the host's resolver and reveals which allowed
+  names were looked up. A lookup that hangs is abandoned by its request at the
+  request's timeout, not interrupted; it keeps one of the job's `maxConcurrent`
+  lookup slots and one of the process's 16 until it settles, so hung lookups
+  can stall later requests of the job until they time out, and make other
+  jobs' lookups fail with `lookup_limit`.
+- **Not tested**: the TLS minimum version and
+  Linux hosts. The automated tests use a local server with a test CA and
+  test-only resolver, address, and port overrides that are not reachable from
+  a request; a public host was tried once by hand (a `GET` of
+  `https://example.com/` through `dist/bunc.js` with `--allow-network`).
+
+Tests: unit tests in `test/sandbox-network.test.ts` (address classification
+including mapped and encoded forms, URL and allowlist checks, contract and
+result validation, header filtering, other backends' refusal, and the proxy
+against a local HTTPS server: redirects re-checked per hop, every cap,
+certificate checks, cancellation, framing violations, the queue ceiling
+against a guest that never reads, lookup slots held by cancelled requests,
+IPv6 answers, `Transfer-Encoding` handling, the process-wide lookup cap, a
+frame written one byte at a time, and the strict response head cap) and guest tests in
+`test/sandbox-unkernel.test.ts` (without `network`: no serial port, Bun's own
+`fetch` fails, `AF_VSOCK` refused; with it: allowed hosts, refused hosts,
+schemes, IP literals, private answers and redirects to them, the response and
+request-count caps, cancellation, concurrency, a malformed frame, and
+`AF_VSOCK` still refused). Verified on macOS arm64 with Bun 1.4.4 on the host
+and Bun 1.4.2 in the guest.
 
 ## Limits
 
@@ -292,6 +528,9 @@ The `JobResult` schema is unchanged and passes `validateJobResult`:
   joining the job cgroup or applying the seccomp filter), that exit status is
   still reported as the program's.
 
+Jobs that use the [network proxy](#network-proxy) also have a `network`
+object; see [Network results](#network-results).
+
 Results identify the guest world through `environmentDigest`: the SHA-256 of
 the JSON form of the descriptor from `unkernelEnvironmentDescriptor()` in
 `src/sandbox/unkernel.ts` (backend `unkernel`, the unkernel package version,
@@ -307,7 +546,8 @@ changes with the in-guest scripts). `unkernelEnvironmentDigest()` computes it.
 - The OOM counter, the pids counter, and `cpuUsageUsec` come from the guest
   kernel. A program that gains guest root could falsify them, or the collected
   files; no such escalation is known, but none was searched for.
-- Job processes cannot create `AF_VSOCK` sockets (tested: `EAFNOSUPPORT`).
+- Job processes cannot create `AF_VSOCK` sockets (tested: `EAFNOSUPPORT`, with
+  and without the network proxy).
   Before the filter, a job opened 240 connections to the host's 9p listener and
   left partial frames buffered there. Their standard streams are pipes inside
   the guest that unkernel relays to the host; bunc keeps reading them past the
