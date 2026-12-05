@@ -2,7 +2,7 @@ import { randomBytes, randomUUID, createHash } from "node:crypto";
 import { open, readlink, realpath, rm } from "node:fs/promises";
 import { constants as osConstants } from "node:os";
 import { join } from "node:path";
-import { createEmptyJobResult, readRequest, SandboxError, type JobResult, type Outcome, type ReasonCode } from "./contract.ts";
+import { createEmptyJobResult, NETWORK_UNSUPPORTED, readRequest, SandboxError, type JobResult, type Outcome, type ReasonCode } from "./contract.ts";
 import { DEFAULT_SANDBOX_POLICY, resolveLimits, validatePolicy, type EffectiveLimits } from "./policy.ts";
 import { parseEnvironmentDescriptor, openPreparedEnvironment } from "./environment.ts";
 import { acquireStateRoot, createJobJournal, StateBusyError, type StateRootLease, type JobJournal, type OwnedResource } from "./state.ts";
@@ -57,6 +57,7 @@ export async function runJob(options: RunJobOptions): Promise<JobResult> {
   try {
     const policy = options.policy ? validatePolicy(await readOperatorJSON(options.policy)) : DEFAULT_SANDBOX_POLICY;
     const request = await readRequest(options.request, policy.fixed.requestBytes);
+    if (request.network) throw new SandboxError("INVALID_REQUEST", NETWORK_UNSUPPORTED);
     limits = resolveLimits(request, policy); result.effectiveLimits = limits; result.policyDigest = hash(policy);
     const descriptor = parseEnvironmentDescriptor(await readOperatorJSON(options.environment));
     if (descriptor.policyRevision !== policy.revision) throw new SandboxError("POLICY_DENIED", "Environment and operator policy revisions differ");

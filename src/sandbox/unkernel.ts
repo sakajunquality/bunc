@@ -10,6 +10,8 @@ import { DEFAULT_SANDBOX_POLICY, resolveLimits, type EffectiveLimits } from "./p
 import { decodeJobFiles } from "./files.ts";
 import { ensureStreamFiles, publishResult, reserveResultDirectory, resultReservation } from "./results.ts";
 import { admitJob, BoundedOutput, checkArtifactSet, collectionError, digestJSON, message, sha256, writeArtifactSet, writeStreamFiles } from "./backend.ts";
+import { NetworkProxy, type NetworkTestHooks } from "./network.ts";
+import { NETWORK_SHIM_SOURCE } from "./network-shim.ts";
 
 /** The exact `unkernel` release this backend was written and tested against. */
 export const UNKERNEL_VERSION = "0.3.0-261202-b033dc7";
@@ -17,7 +19,7 @@ export const UNKERNEL_VERSION = "0.3.0-261202-b033dc7";
  * Must change whenever the guest layout, the in-guest setup or run scripts,
  * or the limit semantics of this backend change.
  */
-export const UNKERNEL_SHIM_REVISION = "bunc-unkernel-shim-4";
+export const UNKERNEL_SHIM_REVISION = "bunc-unkernel-shim-5";
 
 /** Accepted sizes of the operator-supplied guest files, which are read into memory per job. */
 export const GUEST_IMAGE_BYTES = Object.freeze({ min: 1024 * 1024, max: 512 * 1024 * 1024 });
@@ -77,6 +79,12 @@ export interface RunUnkernelJobOptions {
    * ancestor of bunc's module with a `package.json`, if that names bunc).
    */
   unkernelPackage?: string;
+  /**
+   * Operator opt-in for requests that ask for the experimental network
+   * proxy (`request.network`). Default false: such requests are
+   * `rejected`/`POLICY_DENIED`.
+   */
+  allowNetwork?: boolean;
   signal?: AbortSignal;
 }
 
@@ -344,14 +352,27 @@ mount --bind "$scratch/shm" /dev/shm
 echo +pids > /sys/fs/cgroup/cgroup.subtree_control
 mkdir ${JOB_CGROUP}
 echo "$BUNC_PIDS_MAX" > ${JOB_CGROUP}/pids.max
+if [ "$BUNC_NETWORK" = 1 ]; then
+  # The proxy channel: one serial port, usable by the job's group only, in
+  # raw mode so frames pass unchanged.
+  command -v stty >/dev/null || { echo "guest image lacks stty" >&2; exit 1; }
+  test -c /dev/ttyACM0 || { echo "the guest has no serial port for the network proxy" >&2; exit 1; }
+  chown 0:${GUEST_UID} /dev/ttyACM0
+  chmod 0660 /dev/ttyACM0
+  stty -F /dev/ttyACM0 raw -echo
+else
+  ! ls /dev/ttyACM* >/dev/null 2>&1 || { echo "unexpected serial ports without the network proxy" >&2; exit 1; }
+fi
 awk '$1 == "oom_kill" { print $2; found = 1 } END { if (!found) exit 1 }' /proc/vmstat
 `;
 
 // Runs as guest root, then replaces itself with the job: same pid, so the
 // session's exit status is Bun's. The environment, flags, and working
-// directory match the Linux backend's, and stdin is /dev/null as there.
+// directory match the Linux backend's, and stdin is /dev/null as there. The
+// script's arguments ("$@") go to Bun before the program: nothing, or the
+// network shim's --preload.
 const RUN_SCRIPT = String.raw`echo $$ > ${JOB_CGROUP}/cgroup.procs || exit 125
-exec prlimit "--nofile=$BUNC_NOFILE:$BUNC_NOFILE" -- setpriv --reuid=${GUEST_UID} --regid=${GUEST_UID} --clear-groups --no-new-privs --inh-caps=-all --bounding-set=-all --seccomp-filter /opt/bunc/seccomp.bpf -- env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/home/sandbox TMPDIR=/tmp LANG=C.UTF-8 TZ=UTC /opt/bunc/bun --no-install --no-env-file --config=/code/bunfig.toml /code/main.ts </dev/null
+exec prlimit "--nofile=$BUNC_NOFILE:$BUNC_NOFILE" -- setpriv --reuid=${GUEST_UID} --regid=${GUEST_UID} --clear-groups --no-new-privs --inh-caps=-all --bounding-set=-all --seccomp-filter /opt/bunc/seccomp.bpf -- env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/home/sandbox TMPDIR=/tmp LANG=C.UTF-8 TZ=UTC /opt/bunc/bun --no-install --no-env-file --config=/code/bunfig.toml "$@" /code/main.ts </dev/null
 `;
 
 // Stops every process left in the job cgroup and reports its counters. The
@@ -382,6 +403,8 @@ interface UnkernelTestHooks {
   killScript?: string;
   /** Waits this long on the host before collecting /output. */
   collectionDelayMs?: number;
+  /** Network proxy hooks (resolver, trusted test addresses, port, CA); never reachable from a request. */
+  network?: NetworkTestHooks;
 }
 
 const LIST_SCRIPT = String.raw`find /output -mindepth 1 -printf '%y %n %s %b %P\0'`;
@@ -486,6 +509,7 @@ export function runUnkernelJobWithTestHooks(options: RunUnkernelJobOptions, hook
 }
 
 async function runJob(options: RunUnkernelJobOptions, hooks: UnkernelTestHooks): Promise<JobResult> {
+  if (options.allowNetwork !== undefined && typeof options.allowNetwork !== "boolean") throw new TypeError("allowNetwork must be a boolean");
   await reserveResultDirectory(options.resultDir, {
     reservedBytes: resultReservation(resolveLimits({ schemaVersion: 1, code: "" }, DEFAULT_SANDBOX_POLICY)),
   });
@@ -494,6 +518,7 @@ async function runJob(options: RunUnkernelJobOptions, hooks: UnkernelTestHooks):
   let limits: EffectiveLimits | undefined, output: BoundedOutput | undefined, vm: Unkernel.KernelInstance | undefined;
   let executionStarted: number | undefined, terminal = false, kernelExit: Unkernel.ExitResult | undefined;
   let jobStopped = false, stopReport: StopReport | undefined, oomBaseline: number | undefined;
+  let proxy: NetworkProxy | undefined;
   const diagnostics: string[] = [];
   const log = (line: string) => { if (diagnostics.length < 32) diagnostics.push(message(line).slice(0, 400)); };
   // Set when bunc stops the kernel because the guest stopped answering.
@@ -550,9 +575,14 @@ async function runJob(options: RunUnkernelJobOptions, hooks: UnkernelTestHooks):
   const checkCancelled = () => { if (options.signal?.aborted) throw new SandboxError("CANCELLED", "Job cancelled before execution"); };
   try {
     checkCancelled();
-    const admitted = await admitJob(options, result, started);
+    const admitted = await admitJob(options, result, started, { network: true });
     const { request, setupExpired, beforeSetupDeadline, setupDeadline } = admitted;
     limits = admitted.limits;
+    if (request.network) {
+      if (options.allowNetwork !== true) throw new SandboxError("POLICY_DENIED", "The request asks for the network proxy, which the operator has not enabled (--allow-network)");
+      proxy = new NetworkProxy({ network: request.network, hooks: hooks.network });
+      result.network = proxy.usage;
+    }
     const setupTimer = setTimeout(() => setupAbort.abort(setupExpired()), Math.max(0, setupDeadline - performance.now()));
     const remainingSetup = () => Math.max(1, Math.ceil(setupDeadline - performance.now()));
     // Map an aborted unkernel call during setup to the reason it was aborted.
@@ -609,6 +639,10 @@ async function runJob(options: RunUnkernelJobOptions, hooks: UnkernelTestHooks):
       const bunFs = new unkernel.MemoryFs();
       bunFs.writeFile("/bun", bun.bytes, { mode: 0o555 });
       bunFs.writeFile("/seccomp.bpf", SECCOMP_FILTER, { mode: 0o444 });
+      if (proxy) {
+        bunFs.writeFile("/network-shim.mjs", new TextEncoder().encode(NETWORK_SHIM_SOURCE), { mode: 0o444 });
+        bunFs.writeFile("/network.json", new TextEncoder().encode(JSON.stringify({ maxConcurrent: proxy.limits.maxConcurrent, maxRequestBytes: proxy.limits.maxRequestBytes })), { mode: 0o444 });
+      }
       const codeFs = new unkernel.MemoryFs();
       codeFs.writeFile("/main.ts", decoded.code, { mode: 0o444 });
       codeFs.writeFile("/bunfig.toml", new Uint8Array(0), { mode: 0o444 });
@@ -624,6 +658,8 @@ async function runJob(options: RunUnkernelJobOptions, hooks: UnkernelTestHooks):
         cpus: 1,
         log, onOutput: () => {},
         signal: setupAbort.signal,
+        // The network proxy's only channel; without it the guest has no serial port.
+        ...(proxy ? { serial: { ports: 1, attach: [proxy.backend] } } : {}),
         mounts: {
           "/opt/bunc": { fs: bunFs, readOnly: true, timeout: mountTimeout },
           "/code": { fs: codeFs, readOnly: true, timeout: mountTimeout },
@@ -640,7 +676,7 @@ async function runJob(options: RunUnkernelJobOptions, hooks: UnkernelTestHooks):
       }, () => {});
       const setup = await setupStep(instance.exec("sh", ["-c", SETUP_SCRIPT], {
         user: "root", cwd: "/", encoding: "utf8", maxBuffer: 64 * 1024, timeout: remainingSetup(), signal: setupAbort.signal,
-        env: { BUNC_SCRATCH_BYTES: String(limits.scratchBytes), BUNC_SCRATCH_INODES: String(limits.scratchInodes), BUNC_PIDS_MAX: String(limits.pidsMax) },
+        env: { BUNC_SCRATCH_BYTES: String(limits.scratchBytes), BUNC_SCRATCH_INODES: String(limits.scratchInodes), BUNC_PIDS_MAX: String(limits.pidsMax), BUNC_NETWORK: proxy ? "1" : "0" },
       }));
       if (setup.exitCode === 3) throw new SandboxError("ENVIRONMENT_NOT_PREPARED", `The guest Bun executable does not run in the guest image: ${message(setup.stderr.slice(0, 1000)) || "no diagnostics"}`);
       if (setup.exitCode !== 0 || !/^[0-9]{1,18}\n$/.test(setup.stdout)) {
@@ -648,7 +684,7 @@ async function runJob(options: RunUnkernelJobOptions, hooks: UnkernelTestHooks):
       }
       oomBaseline = Number(setup.stdout.trim());
       checkCancelled();
-      subprocess = await setupStep(instance.spawn("sh", ["-c", RUN_SCRIPT], {
+      subprocess = await setupStep(instance.spawn("sh", ["-c", RUN_SCRIPT, "sh", ...(proxy ? ["--preload", "/opt/bunc/network-shim.mjs"] : [])], {
         pty: false, user: "root", cwd: "/work", timeout: remainingSetup(), signal: setupAbort.signal,
         env: { BUNC_NOFILE: String(limits.nofile) },
       }));
@@ -688,7 +724,7 @@ async function runJob(options: RunUnkernelJobOptions, hooks: UnkernelTestHooks):
     let ended: Unkernel.PtyEnd | { type: "kernel"; exit: Unkernel.ExitResult };
     try { ended = await Promise.race([subprocess.ended, kernelGone]); }
     catch (error) { ended = { type: "lost" }; log(`session failed: ${message(error)}`); }
-    finally { sessionEnded = true; clearTimeout(deadline); clearTimeout(lostTimer); }
+    finally { sessionEnded = true; clearTimeout(deadline); clearTimeout(lostTimer); proxy?.close(); }
     result.metrics.executeMs = Math.round(performance.now() - executionStarted);
     // A short-lived program can exit before its last output is read.
     let drainTimer: ReturnType<typeof setTimeout> | undefined;
@@ -751,6 +787,9 @@ async function runJob(options: RunUnkernelJobOptions, hooks: UnkernelTestHooks):
     }
   } finally {
     options.signal?.removeEventListener("abort", cancel);
+    // Every request in progress is aborted; the counts in result.network are final.
+    proxy?.close();
+    if (proxy) result.network = structuredClone(proxy.usage);
     if (executionStarted === undefined) result.metrics.prepareMs = Math.round(performance.now() - started);
     const finalizationStarted = performance.now();
     // Guest bytes are copied into host memory first; the kernel is stopped

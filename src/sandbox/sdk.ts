@@ -172,6 +172,12 @@ export interface UnkernelRunnerOptions {
    * files; the working directory is never searched.
    */
   unkernelPackage?: string;
+  /**
+   * Operator opt-in for requests with `network` (the experimental HTTPS
+   * proxy; see docs/SANDBOX_UNKERNEL.md). Default false: such requests are
+   * `rejected`/`POLICY_DENIED`.
+   */
+  allowNetwork?: boolean;
 }
 
 /**
@@ -186,6 +192,7 @@ export function createUnkernelRunner(input: UnkernelRunnerOptions): Runner {
   }
   if (input.policy !== undefined && (typeof input.policy !== "string" || !isAbsolute(input.policy) || input.policy.includes("\0"))) throw new TypeError("policy must be an absolute path");
   if (input.unkernelPackage !== undefined && (typeof input.unkernelPackage !== "string" || !isAbsolute(input.unkernelPackage) || input.unkernelPackage.includes("\0"))) throw new TypeError("unkernelPackage must be an absolute path");
+  if (input.allowNetwork !== undefined && typeof input.allowNetwork !== "boolean") throw new TypeError("allowNetwork must be a boolean");
   const options = Object.freeze({ ...input });
   return Object.freeze({
     async run(requestValue: JobRequest, runOptions: RunOptions = {}): Promise<RunnerResult> {
@@ -194,7 +201,7 @@ export function createUnkernelRunner(input: UnkernelRunnerOptions): Runner {
       await mkdir(options.resultsRoot, { recursive: true, mode: 0o700 });
       const resultDir = join(options.resultsRoot, randomUUID());
       const { runUnkernelJob } = await import("./unkernel.ts");
-      const result = await runUnkernelJob({ request, policy: options.policy, resultDir, guestImage: options.guestImage, guestBun: options.guestBun, unkernelPackage: options.unkernelPackage, signal: runOptions.signal });
+      const result = await runUnkernelJob({ request, policy: options.policy, resultDir, guestImage: options.guestImage, guestBun: options.guestBun, unkernelPackage: options.unkernelPackage, allowNetwork: options.allowNetwork === true, signal: runOptions.signal });
       try { return { ...validateJobResult(result), resultDirectory: resultDir }; }
       catch (error) { throw new SandboxInfrastructureError("INVALID_RESULT", "The unkernel backend produced an invalid result", { cause: error }); }
     },

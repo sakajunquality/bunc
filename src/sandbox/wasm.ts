@@ -464,7 +464,7 @@ export async function runWasmJob(options: RunWasmJobOptions): Promise<JobResult>
   options.signal?.addEventListener("abort", cancel, { once: true });
   try {
     if (options.signal?.aborted) throw new SandboxError("CANCELLED", "Job cancelled before execution");
-    const admitted = await admitJob(options, result, started);
+    const admitted = await admitJob(options, result, started, { network: false });
     const { request, setupExpired, beforeSetupDeadline } = admitted;
     const setupDeadline = admitted.setupDeadline;
     limits = admitted.limits;
