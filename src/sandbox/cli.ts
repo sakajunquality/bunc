@@ -1,5 +1,5 @@
 import { parseArgs } from "node:util";
-import { resolve, join, basename, dirname } from "node:path";
+import { resolve, join, basename, dirname, isAbsolute } from "node:path";
 import { lstat, realpath, rm } from "node:fs/promises";
 import { dlopen, ptr, read } from "bun:ffi";
 import { prepareEnvironment, parseEnvironmentDescriptor, inspectPreparedCache, removeIncompletePreparations, removePreparedEnvironments } from "./environment.ts";
@@ -15,6 +15,7 @@ export const sandboxHelp = `Usage:
   bunc sandbox prepare --experimental-sandbox --layout PATH --environment FILE [--state-root PATH]
   bunc sandbox run --experimental-sandbox --environment FILE --request FILE --result-dir PATH [--policy FILE] [--state-root PATH] [--cgroup-parent PATH]
   bunc sandbox run --experimental-sandbox --backend wasm --request FILE --result-dir PATH [--policy FILE]
+  bunc sandbox run --experimental-sandbox --backend unkernel --request FILE --result-dir PATH [--policy FILE] --guest-image FILE --guest-bun FILE [--unkernel-package DIR]
   bunc sandbox gc --experimental-sandbox [--state-root PATH] [--cgroup-parent PATH]
   bunc sandbox cache --experimental-sandbox [--state-root PATH] [--remove KEY]
 
@@ -24,6 +25,11 @@ The trusted operator configures paths; an agent supplies only request JSON.
 --backend wasm runs JavaScript in an in-process QuickJS/WebAssembly engine without
 privileges (tested on macOS arm64 and Linux arm64; not Windows). It is not
 Bun-compatible and not an isolation boundary.
+--backend unkernel boots a fresh Linux kernel compiled to WebAssembly (the optional,
+pre-release unkernel package) in-process and runs real Bun from the operator's local
+--guest-image and --guest-bun files. unkernel is loaded from node_modules of bunc's installation root,
+or only from an absolute --unkernel-package DIR (never from the working directory). Tested on macOS arm64
+only; not an isolation boundary.
 `;
 
 /** CLI exit status shared by every backend; the SDK checks the same mapping. */
@@ -33,15 +39,23 @@ export function resultExitCode(result: JobResult): number {
   return ["failed", "timed_out", "cancelled", "resource_exhausted"].includes(result.outcome) ? 1 : 2;
 }
 
-async function runWasmCli(values: { request?: string; "result-dir"?: string; policy?: string }): Promise<number> {
-  if (!values.request || !values["result-dir"]) throw new Error("run --backend wasm requires --request and --result-dir");
-  const { runWasmJob } = await import("./wasm.ts");
+type InProcessValues = { request?: string; "result-dir"?: string; policy?: string; "guest-image"?: string; "guest-bun"?: string; "unkernel-package"?: string };
+
+async function runInProcessCli(backend: "wasm" | "unkernel", values: InProcessValues): Promise<number> {
+  if (!values.request || !values["result-dir"]) throw new Error(`run --backend ${backend} requires --request and --result-dir`);
+  if (backend === "unkernel" && (!values["guest-image"] || !values["guest-bun"])) throw new Error("run --backend unkernel requires --guest-image and --guest-bun");
+  // Validated as given: a relative or empty value must not become a path below the working directory.
+  const unkernelPackage = values["unkernel-package"];
+  if (unkernelPackage !== undefined && (!isAbsolute(unkernelPackage) || unkernelPackage.includes("\0"))) throw new Error("--unkernel-package must be an absolute path");
   const controller = new AbortController();
   const cancel = () => controller.abort();
   process.on("SIGTERM", cancel); process.on("SIGINT", cancel);
   try {
-    const result = await runWasmJob({ request: resolve(values.request), resultDir: resolve(values["result-dir"]),
-      policy: values.policy ? resolve(values.policy) : undefined, signal: controller.signal });
+    const common = { request: resolve(values.request), resultDir: resolve(values["result-dir"]),
+      policy: values.policy ? resolve(values.policy) : undefined, signal: controller.signal };
+    const result = backend === "wasm"
+      ? await (await import("./wasm.ts")).runWasmJob(common)
+      : await (await import("./unkernel.ts")).runUnkernelJob({ ...common, guestImage: resolve(values["guest-image"]!), guestBun: resolve(values["guest-bun"]!), unkernelPackage });
     console.log(JSON.stringify(result));
     return resultExitCode(result);
   } finally { process.off("SIGTERM", cancel); process.off("SIGINT", cancel); }
@@ -75,14 +89,20 @@ export async function sandboxCli(args: string[], privateMount = false): Promise<
     layout: { type: "string" }, request: { type: "string" }, "result-dir": { type: "string" },
     "state-root": { type: "string" }, "cgroup-parent": { type: "string" },
     remove: { type: "string", multiple: true }, backend: { type: "string" },
+    "guest-image": { type: "string" }, "guest-bun": { type: "string" }, "unkernel-package": { type: "string" },
   } });
   if (!values["experimental-sandbox"]) throw new Error("Sandbox commands require --experimental-sandbox; use only in a disposable Linux laboratory");
+  if (values.backend !== "unkernel") {
+    const unkernelOnly = (["guest-image", "guest-bun", "unkernel-package"] as const).filter(name => values[name] !== undefined);
+    if (unkernelOnly.length) throw new Error(`--${unkernelOnly.join(", --")} requires --backend unkernel`);
+  }
   if (values.backend !== undefined && values.backend !== "linux") {
-    if (values.backend !== "wasm") throw new Error("--backend must be linux or wasm");
-    if (positionals.length !== 1 || positionals[0] !== "run") throw new Error("--backend wasm supports only sandbox run");
+    const backend = values.backend;
+    if (backend !== "wasm" && backend !== "unkernel") throw new Error("--backend must be linux, wasm, or unkernel");
+    if (positionals.length !== 1 || positionals[0] !== "run") throw new Error(`--backend ${backend} supports only sandbox run`);
     const linuxOnly = (["environment", "state-root", "cgroup-parent", "layout", "remove"] as const).filter(name => values[name] !== undefined);
-    if (linuxOnly.length) throw new Error(`--backend wasm does not accept --${linuxOnly.join(", --")}`);
-    return runWasmCli(values);
+    if (linuxOnly.length) throw new Error(`--backend ${backend} does not accept --${linuxOnly.join(", --")}`);
+    return runInProcessCli(backend, values);
   }
   if (process.platform !== "linux" || !["arm64", "x64"].includes(process.arch) || process.getuid?.() !== 0) throw new Error("Experimental sandbox requires root in a native Linux arm64/amd64 disposable host");
   const command = positionals[0];

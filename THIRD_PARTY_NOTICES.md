@@ -1859,3 +1859,17 @@ Apache License
    See the License for the specific language governing permissions and
    limitations under the License.
 ```
+
+## Optional, not bundled: unkernel 0.3.0-261202-b033dc7
+
+The experimental `--backend unkernel` loads the npm package
+[`unkernel`](https://github.com/pithings/unkernel) at run time when it is
+installed next to bunc as an optional dependency. It is **not** included in
+`dist/bunc.js`, the standalone binaries, or release assets, so this file does
+not reproduce its licenses. Its package license is `MIT AND GPL-2.0-only`: the
+SDK is MIT (Copyright (c) 2026 Pooya Parsa), and its kernel bundle
+(`unkernel.wasm`, Linux 7.3 and BusyBox) is GPL-2.0. See `LICENSE`,
+`LICENSE-MIT`, and `THIRD-PARTY.md` in the installed package for the full
+texts and source locations. The guest image and the linux-aarch64 Bun
+executable that `scripts/unkernel-assets.ts` downloads for local testing are
+likewise not distributed by bunc; each carries its own licenses.
