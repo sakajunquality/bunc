@@ -98,8 +98,8 @@ export async function packResultBundle(resultDir: string, returned: JobResult): 
   await walk("", 0);
 
   for (const [path, want] of expected) {
-    // A stream file is optional only if the result records it as empty.
-    if (!want.present && !((path === result.stdout.file || path === result.stderr.file) && want.bytes === 0)) throw new BundleError(`The result lists a missing file: ${path}`);
+    // Every listed file, including empty stream files, must be present.
+    if (!want.present) throw new BundleError(`The result lists a missing file: ${path}`);
   }
   return encodeTar(entries.sort(order));
 }

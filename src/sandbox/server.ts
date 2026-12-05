@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { mkdir, rm } from "node:fs/promises";
 import { dirname, isAbsolute, resolve } from "node:path";
-import { SandboxError, validateRequest, type JobRequest, type JobResult } from "./contract.ts";
+import { SandboxError, validateJobResult, validateRequest, type JobRequest, type JobResult } from "./contract.ts";
 import { BundleError, packResultBundle } from "./bundle.ts";
 import { SandboxInfrastructureError, type Runner } from "./sdk.ts";
 
@@ -156,7 +156,7 @@ export async function createSandboxServer(options: SandboxServerOptions): Promis
       log({ severity: "WARNING", message: "sandbox job refused", status: 413, error: "PAYLOAD_TOO_LARGE", requestBytes: length });
       return errorResponse(413, "PAYLOAD_TOO_LARGE", `The request body exceeds ${SERVER_MAX_REQUEST_BYTES} bytes`);
     }
-    if (current || stopping) {
+    if (current) {
       log({ severity: "WARNING", message: "sandbox job refused", status: 429, error: "BUSY" });
       return errorResponse(429, "BUSY", "A job is already running in this server", { "retry-after": "1" });
     }
@@ -254,6 +254,10 @@ export async function createSandboxServer(options: SandboxServerOptions): Promis
         log({ severity: "WARNING", message: "sandbox job refused", status: 503, error: "UNHEALTHY" });
         return errorResponse(503, "UNHEALTHY", "The server could not remove an earlier job's results and takes no more jobs");
       }
+      if (stopping) {
+        log({ severity: "WARNING", message: "sandbox job refused", status: 503, error: "SHUTTING_DOWN" });
+        return errorResponse(503, "SHUTTING_DOWN", "The server is stopping", { connection: "close" });
+      }
       if (!isJsonContentType(request.headers.get("content-type"))) {
         log({ severity: "WARNING", message: "sandbox job refused", status: 415, error: "UNSUPPORTED_MEDIA_TYPE" });
         return errorResponse(415, "UNSUPPORTED_MEDIA_TYPE", "Content-Type must be application/json");
@@ -283,13 +287,23 @@ export async function createSandboxServer(options: SandboxServerOptions): Promis
   });
 }
 
-/** What a job log line may say about a result: no code, inputs, output, or URLs. */
-function summarize(result: JobResult): Record<string, unknown> {
+/**
+ * What a job log line may say about a result: only enums and numbers of a
+ * result that passes validateJobResult (no run ID, signal name, limit names,
+ * or other free text). A result that does not validate contributes nothing.
+ */
+function summarize(returned: JobResult): Record<string, unknown> {
+  let result: JobResult;
+  try {
+    const { resultDirectory: _, ...rest } = returned as JobResult & { resultDirectory?: unknown };
+    result = validateJobResult(rest);
+  } catch { return { resultValid: false }; }
+  const counts = (map: Partial<Record<string, number>>) => Object.values(map).reduce<number>((total, count) => total + (count ?? 0), 0);
   return {
-    runId: result.runId, outcome: result.outcome, phase: result.phase, reason: result.reason?.code ?? null,
-    exitCode: result.exitCode, signal: result.signal, limitsHit: result.limitsHit, cleanup: result.cleanup,
+    outcome: result.outcome, phase: result.phase, reason: result.reason?.code ?? null,
+    exitCode: result.exitCode, cleanup: result.cleanup, limitsHitCount: result.limitsHit.length,
     artifacts: result.artifacts.length, stdoutBytes: result.stdout.bytes, stderrBytes: result.stderr.bytes,
-    metrics: result.metrics,
-    ...(result.network ? { network: { requests: result.network.requests, responses: result.network.responses, requestBytes: result.network.requestBytes, responseBytes: result.network.responseBytes, denied: result.network.denied, failed: result.network.failed } } : {}),
+    metrics: { prepareMs: result.metrics.prepareMs, executeMs: result.metrics.executeMs, finalizeMs: result.metrics.finalizeMs, cpuUsageUsec: result.metrics.cpuUsageUsec, memoryPeakBytes: result.metrics.memoryPeakBytes },
+    ...(result.network ? { network: { requests: result.network.requests, responses: result.network.responses, requestBytes: result.network.requestBytes, responseBytes: result.network.responseBytes, denied: counts(result.network.denied), failed: counts(result.network.failed) } } : {}),
   };
 }

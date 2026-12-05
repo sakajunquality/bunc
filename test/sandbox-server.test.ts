@@ -135,7 +135,8 @@ test("returns a job's bundle as a tar archive that matches result.json, then del
   expect(await readdir(resultsRoot)).toEqual([]);
   const jobLogs = logs.filter(record => record.message === "sandbox job");
   expect(jobLogs).toHaveLength(1);
-  expect(jobLogs[0]).toMatchObject({ severity: "INFO", status: 200, outcome: "succeeded", runId: result.runId, artifacts: 2, bundleBytes: expect.any(Number) });
+  expect(jobLogs[0]).toMatchObject({ severity: "INFO", status: 200, outcome: "succeeded", reason: null, artifacts: 2, bundleBytes: expect.any(Number) });
+  for (const field of ["runId", "signal", "limitsHit"]) expect(jobLogs[0]).not.toHaveProperty(field);
   expect((jobLogs[0]!.timings as Record<string, number>).totalMs).toBeGreaterThanOrEqual(0);
   const logText = JSON.stringify(logs);
   for (const marker of [secret, "out-marker-91c2", "input-marker", "abcd"]) expect(logText).not.toContain(marker);
@@ -366,6 +367,55 @@ test("a job whose results cannot be removed makes the server unhealthy", async (
     expect(refused.status).toBe(503);
     expect(await refused.json()).toMatchObject({ error: "UNHEALTHY" });
   } finally { for (const path of locked) await chmod(path, 0o700); }
+});
+
+test("requires both stream files even when they are empty", async () => {
+  const { url } = await start(root => ({
+    async run(request, options) {
+      const result = await createWasmRunner({ resultsRoot: root }).run(request, options);
+      expect(result.stderr.bytes).toBe(0);
+      await rm(join(result.resultDirectory, "stderr.bin"));
+      return result;
+    },
+  }));
+  const response = await post(url("/run"), { schemaVersion: 1, code: "console.log(1)" });
+  expect(response.status).toBe(500);
+  expect(await response.json()).toMatchObject({ error: "INVALID_RESULT" });
+});
+
+test("failure logs carry no free text from an unvalidated result", async () => {
+  const secret = "secret-signal-text-55e1";
+  const { url, logs } = await start(root => ({
+    async run(request, options) {
+      const result = await createWasmRunner({ resultsRoot: root }).run(request, options);
+      return { ...result, signal: secret, limitsHit: [secret], runId: secret, resultDirectory: "/elsewhere/job" };
+    },
+  }));
+  const response = await post(url("/run"), { schemaVersion: 1, code: "1" });
+  expect(response.status).toBe(500);
+  expect(logs.find(record => record.message === "sandbox job failed")).toMatchObject({ error: "INVALID_RESULT", outcome: "succeeded" });
+  expect(JSON.stringify(logs)).not.toContain(secret);
+});
+
+test("a request that arrives during shutdown gets 503 SHUTTING_DOWN", async () => {
+  // A runner slow to observe cancellation keeps stop() waiting.
+  let release!: () => void;
+  const released = new Promise<void>(resolve => { release = resolve; });
+  let started!: () => void;
+  const running = new Promise<void>(resolve => { started = resolve; });
+  const { server, url } = await start(root => ({
+    async run(request) { started(); await released; return createWasmRunner({ resultsRoot: root }).run(request); },
+  }));
+  servers.splice(servers.indexOf(server), 1);
+  const first = post(url("/run"), { schemaVersion: 1, code: "1" });
+  await running;
+  const stopped = server.stop();
+  const late = await post(url("/run"), { schemaVersion: 1, code: "1" });
+  expect(late.status).toBe(503);
+  expect(await late.json()).toMatchObject({ error: "SHUTTING_DOWN" });
+  release();
+  expect((await first).status).toBe(200);
+  await stopped;
 });
 
 test("refuses a result outside the job's results root", async () => {

@@ -88,7 +88,7 @@ The request is `Content-Type: application/json` (an optional
 | 429 | `{"error":"BUSY",...}`, `Retry-After: 1` | A job is already running in this process. Retrying is safe: nothing ran |
 | 500 | `{"error":"INVALID_RESULT" or "INTERNAL",...}` | The runner failed, or its result directory did not hold exactly the bundle its result describes |
 | 503 | `{"error":"SPAWN_FAILED" or "SUPERVISOR_INTERRUPTED",...}` | The runner could not start, or the job was interrupted without a result |
-| 503 | `{"error":"SHUTTING_DOWN",...}` | The server stopped while the body was still being read; nothing ran |
+| 503 | `{"error":"SHUTTING_DOWN",...}` | The server is stopping: the request arrived during shutdown, or its body was still being read; nothing ran |
 | 503 | `{"error":"UNHEALTHY",...}` | The server could not remove an earlier job's results and takes no more jobs |
 | 404, 405 | `{"error":"NOT_FOUND"}`, `{"error":"METHOD_NOT_ALLOWED"}` | Other paths and methods |
 
@@ -108,7 +108,8 @@ request gets `413`.
 The archive holds exactly the files bunc wrote in the job's result directory,
 named relative to it: `result.json`, `stdout.bin`, `stderr.bin`, and
 `artifacts/<path>` for each collected artifact, plus directory entries
-(`artifacts/`, and its subdirectories). Before archiving, the server checks
+(`artifacts/`, and its subdirectories). Both stream files are always present,
+even when empty. Before archiving, the server checks
 that every file is a regular file or directory, that the file set is exactly
 `result.json`, the two stream files, and the artifacts that `result.json`
 lists, and that each listed file has the recorded size and SHA-256. The
@@ -157,7 +158,8 @@ A request body must arrive completely within 30 s of the start of the read
 stalled upload cannot hold the only job slot.
 
 `stop()` (and `SIGTERM`/`SIGINT` for the CLI) stops accepting requests and
-aborts whatever is in progress. A body still being read is abandoned at once
+aborts whatever is in progress. A request that arrives while it waits gets
+`503 SHUTTING_DOWN` (tested with a runner slow to observe cancellation). A body still being read is abandoned at once
 (its client gets `503 SHUTTING_DOWN`; tested to finish promptly with a stalled
 upload). A running job is aborted and awaited; its client receives the bundle
 with outcome `cancelled` if the backend produced one. On Cloud Run, an
@@ -175,11 +177,14 @@ inspect `--results-dir`, which may still hold that job's code and results.
 ## Logs
 
 Each request to `/run` produces one JSON line on stdout with `severity` and
-`message` (Cloud Logging reads both): the HTTP status, the error code, the outcome, phase,
-reason code, exit code or signal, `limitsHit`, cleanup, artifact count,
-stdout and stderr byte counts, the result's `metrics`, network usage counts
-when the job used the proxy, the request and bundle sizes, and timings
-(`readMs`, `runMs`, `packMs`, `totalMs`). Lines never contain the job's code,
+`message` (Cloud Logging reads both): the HTTP status, the error code, the
+request and bundle sizes, and timings (`readMs`, `runMs`, `packMs`,
+`totalMs`). When the runner returned a result that passes `validateJobResult`,
+the line adds only its enums and numbers: outcome, phase, reason code, exit
+code, cleanup, the number of `limitsHit` entries, artifact count, stdout and
+stderr byte counts, `metrics`, and network request, byte, denial, and failure
+counts. It never logs the run ID, signal name, limit names, or any field of a
+result that does not validate (`resultValid: false`). Lines never contain the job's code,
 inputs, output, artifacts, or URLs. Failure lines add only the error's code
 and class (such as `SandboxInfrastructureError`), never its message, which a
 runner may have filled with job data; a failed removal adds the system error
