@@ -27,6 +27,10 @@ contract with real Bun inside a fresh Linux kernel compiled to WebAssembly,
 booted per job in-process from operator-supplied local guest files. It uses the
 pre-release, optional `unkernel` package, is verified on macOS arm64 only, and is
 not an isolation boundary.
+An [experimental HTTP server](docs/SANDBOX_SERVER.md) (`bunc sandbox serve`) runs
+one job per request, one at a time, and returns the result bundle as a tar archive. It
+authenticates nobody; [`examples/cloud-run/`](examples/cloud-run/README.md) puts it
+behind Cloud Run IAM.
 
 ## Quick start on macOS
 
@@ -252,6 +256,7 @@ modes, and the kind experiment on native Linux amd64 and arm64.
 - `scripts/compile.ts`: standalone Linux arm64/x64 builds.
 - `scripts/release.ts`, `scripts/verify-release.ts`: candidate preparation and verification.
 - `examples/web/`: the bunko-built example application.
+- `src/sandbox/server.ts`, `examples/cloud-run/`: the experimental sandbox runner HTTP server.
 
 Code and documentation are in English. See [AGENTS.md](AGENTS.md) for contributor
 verification requirements.

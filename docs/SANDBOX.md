@@ -17,6 +17,10 @@ request and result layout. It boots a fresh Linux kernel compiled to WebAssembly
 per job inside the bunc process and runs real Bun from local guest files; it is
 verified on macOS arm64 only and is not an isolation boundary either.
 
+An experimental [HTTP server](SANDBOX_SERVER.md), `bunc sandbox serve`, accepts
+the same request over HTTP and returns the result bundle as a tar archive, with
+the unkernel or wasm backend. It does not authenticate callers.
+
 This is laboratory software for trusted, operator-approved images on disposable
 Linux hosts. Namespaces share the outer Linux kernel. The implementation and
 its native fork bootstrap have not undergone a security audit. Do not use this
