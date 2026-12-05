@@ -49,3 +49,20 @@ bun src/runtime.ts sandbox run --experimental-sandbox --backend wasm \
 
 The request's code runs as JavaScript in QuickJS, not in Bun. It works because
 it only uses `Bun.file`, `Bun.write`, and `console.log`.
+
+[`run-unkernel.ts`](run-unkernel.ts) runs the same two requests with real Bun
+through the experimental [unkernel backend](../../docs/SANDBOX_UNKERNEL.md): a
+fresh Linux kernel compiled to WebAssembly per job, in-process, without root.
+It is verified on macOS arm64 only. Fetch the local guest files first; results
+go below `.bunc-output/execute-unkernel/` unless another results root is given:
+
+```sh
+export BUNC_UNKERNEL_IMAGE="$(bun scripts/unkernel-assets.ts --print image)"
+export BUNC_UNKERNEL_BUN="$(bun scripts/unkernel-assets.ts --print bun)"
+bun examples/execute/run-unkernel.ts [/absolute/results/root]
+# Or through the CLI:
+mkdir -p -m 700 .bunc-output/unkernel-results
+bun src/runtime.ts sandbox run --experimental-sandbox --backend unkernel \
+  --request examples/execute/request.json --result-dir "$PWD/.bunc-output/unkernel-results/job-001" \
+  --guest-image "$BUNC_UNKERNEL_IMAGE" --guest-bun "$BUNC_UNKERNEL_BUN"
+```

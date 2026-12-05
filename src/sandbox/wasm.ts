@@ -1,13 +1,12 @@
-import { createHash, randomUUID } from "node:crypto";
-import { constants } from "node:fs";
-import { mkdir, open, rm } from "node:fs/promises";
-import { join } from "node:path";
+import { randomUUID } from "node:crypto";
 import type { QuickJSContext, QuickJSHandle } from "quickjs-emscripten-core";
-import { createEmptyJobResult, readRequest, SandboxError, validateRelativePath, validateRequest, type Artifact, type JobRequest, type JobResult, type Outcome, type ReasonCode } from "./contract.ts";
-import { DEFAULT_SANDBOX_POLICY, resolveLimits, validatePolicy, type EffectiveLimits, type SandboxPolicy } from "./policy.ts";
-import { decodeJobFiles, writeExclusive } from "./files.ts";
-import { readOperatorJSON } from "./operator.ts";
+import { createEmptyJobResult, SandboxError, validateRelativePath, type Artifact, type JobRequest, type JobResult, type Outcome, type ReasonCode } from "./contract.ts";
+import { DEFAULT_SANDBOX_POLICY, resolveLimits, type EffectiveLimits } from "./policy.ts";
+import { decodeJobFiles } from "./files.ts";
 import { ensureStreamFiles, publishResult, reserveResultDirectory, resultReservation } from "./results.ts";
+import { admitJob, BoundedOutput, digestJSON, message, writeArtifactSet, writeStreamFiles } from "./backend.ts";
+
+export { BoundedOutput } from "./backend.ts";
 
 /**
  * Identity of the wasm guest world. `shimRevision` must change whenever the
@@ -38,17 +37,6 @@ const WRITABLE_ROOTS = ["/output", "/work", "/tmp"] as const;
 const MAX_GUEST_PATH_BYTES = 4096;
 const JOB_BATCH = 1024;
 const GUEST_STACK_BYTES = 256 * 1024;
-const OUTPUT_BLOCK_BYTES = 64 * 1024;
-
-function digestJSON(value: unknown) { return `sha256:${createHash("sha256").update(JSON.stringify(value)).digest("hex")}`; }
-/** Well-formed and cut on a code-point boundary, so results always validate. */
-function message(error: unknown) {
-  const text = error instanceof Error ? error.message : String(error);
-  let end = Math.min(text.length, 2000);
-  if (end < text.length && (text.charCodeAt(end - 1) & 0xfc00) === 0xd800) end--;
-  return text.slice(0, end).toWellFormed();
-}
-const sha256 = (data: Uint8Array) => `sha256:${createHash("sha256").update(data).digest("hex")}`;
 
 class GuestFsError extends Error {
   readonly code: string;
@@ -137,51 +125,6 @@ export class VirtualFileSystem {
     this.scratchInodes = plan.inodes; this.scratchBytes = plan.bytesAfter;
     return bytes.byteLength;
   }
-}
-
-/** Bounded combined stdout/stderr retention with the Linux backend's truncation flags. */
-export class BoundedOutput {
-  // Retained bytes are packed into fixed-size blocks, so host memory scales
-  // with the byte budget rather than with the number of writes.
-  private readonly blocks: [Buffer[], Buffer[]] = [[], []];
-  private readonly filled = [0, 0];
-  readonly bytes = [0, 0];
-  readonly truncated = [false, false];
-  exceeded = false;
-  private retained = 0;
-  constructor(private readonly limit: number, private readonly onLimit: () => void) {}
-  get remaining(): number { return this.limit - this.retained; }
-  /** Record an overflow whose bytes were never materialized on the host. */
-  overflow(index: 0 | 1): void {
-    this.truncated[index] = true;
-    if (!this.exceeded) { this.exceeded = true; this.onLimit(); }
-  }
-  /** Retain the prefix of `bytes` that fits; `total` is the full size the guest produced. */
-  writeBytes(index: 0 | 1, bytes: Uint8Array, total = bytes.byteLength): void {
-    if (this.exceeded) { this.truncated[index] = true; return; }
-    const keep = Math.min(this.remaining, bytes.byteLength, total);
-    if (keep > 0) { this.append(index, bytes.subarray(0, keep)); this.bytes[index]! += keep; this.retained += keep; }
-    if (keep < total) this.overflow(index);
-  }
-  /** Retained bytes per stream, as views over the packed blocks. */
-  get chunks(): [Buffer[], Buffer[]] {
-    const view = (index: 0 | 1) => this.blocks[index].map((block, position, all) => position === all.length - 1 ? block.subarray(0, this.filled[index]) : block);
-    return [view(0), view(1)];
-  }
-  private append(index: 0 | 1, bytes: Uint8Array): void {
-    const blocks = this.blocks[index];
-    let offset = 0;
-    while (offset < bytes.byteLength) {
-      if (!blocks.length || this.filled[index] === blocks[blocks.length - 1]!.byteLength) {
-        blocks.push(Buffer.allocUnsafe(Math.min(OUTPUT_BLOCK_BYTES, this.limit))); this.filled[index] = 0;
-      }
-      const block = blocks[blocks.length - 1]!;
-      const count = Math.min(block.byteLength - this.filled[index]!, bytes.byteLength - offset);
-      block.set(bytes.subarray(offset, offset + count), this.filled[index]);
-      this.filled[index]! += count; offset += count;
-    }
-  }
-  write(index: 0 | 1, text: string): void { this.writeBytes(index, Buffer.from(text.toWellFormed(), "utf8")); }
 }
 
 // Evaluated once per context as a global script, before any guest code. It
@@ -490,52 +433,11 @@ export function installHost(context: QuickJSContext, fs: VirtualFileSystem, outp
   return { describeError, release };
 }
 
-async function collectVirtualArtifacts(fs: VirtualFileSystem, resultDir: string, limits: EffectiveLimits, expired: () => boolean): Promise<Artifact[]> {
-  const collectionError = (code: "ARTIFACT_INVALID" | "ARTIFACT_LIMIT" | "COLLECTION_TIMEOUT", text: string) => new SandboxError(code, text);
-  const checkDeadline = () => { if (expired()) throw collectionError("COLLECTION_TIMEOUT", "Artifact collection exceeded the finalization deadline"); };
+function collectVirtualArtifacts(fs: VirtualFileSystem, resultDir: string, limits: EffectiveLimits, expired: () => boolean): Promise<Artifact[]> {
   const prefix = "/output/";
-  const directories = [...fs.directories].filter(path => path.startsWith(prefix)).map(path => path.slice(prefix.length)).sort();
-  const files = [...fs.files].filter(([path]) => path.startsWith(prefix)).map(([path, bytes]) => ({ path: path.slice(prefix.length), bytes }))
-    .sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
-  if (directories.length + files.length > limits.artifactEntries) throw collectionError("ARTIFACT_LIMIT", "Artifact entry limit exceeded");
-  if (directories.length > limits.artifactDirectories) throw collectionError("ARTIFACT_LIMIT", "Artifact directory limit exceeded");
-  if (files.length > limits.artifactFiles) throw collectionError("ARTIFACT_LIMIT", "Artifact file limit exceeded");
-  // Names that differ only in case collide on case-insensitive volumes (the
-  // macOS default); refuse the set before any host write.
-  const folded = new Set<string>();
-  for (const name of [...directories, ...files.map(file => file.path)]) {
-    const key = name.normalize("NFC").toLowerCase();
-    if (folded.has(key)) throw collectionError("ARTIFACT_INVALID", `Artifact paths collide when compared case-insensitively: ${name}`);
-    folded.add(key);
-  }
-  let total = 0;
-  for (const file of files) {
-    try { validateRelativePath(file.path, "artifact path", { depth: limits.pathDepth, bytes: limits.pathBytes }); }
-    catch { throw collectionError("ARTIFACT_INVALID", `Invalid artifact path: ${file.path}`); }
-    total += file.bytes.byteLength;
-    if (total > limits.artifactBytes) throw collectionError("ARTIFACT_LIMIT", `Artifact byte limit exceeded at ${file.path}`);
-  }
-  const artifactsRoot = join(resultDir, "artifacts");
-  await mkdir(artifactsRoot, { mode: 0o700 });
-  try {
-    for (const directory of directories) { checkDeadline(); await mkdir(join(artifactsRoot, directory), { mode: 0o700 }); }
-    const artifacts: Artifact[] = [];
-    for (const file of files) {
-      checkDeadline();
-      await writeExclusive(join(artifactsRoot, file.path), file.bytes, 0o600);
-      artifacts.push({ path: file.path, file: `artifacts/${file.path}`, bytes: file.bytes.byteLength, sha256: sha256(file.bytes) });
-    }
-    for (const directory of [...directories.reverse(), ""]) {
-      checkDeadline();
-      const handle = await open(join(artifactsRoot, directory), "r");
-      try { await handle.sync(); } finally { await handle.close(); }
-    }
-    checkDeadline();
-    return artifacts;
-  } catch (error) {
-    await rm(artifactsRoot, { recursive: true, force: true });
-    throw error;
-  }
+  const directories = [...fs.directories].filter(path => path.startsWith(prefix)).map(path => path.slice(prefix.length));
+  const files = [...fs.files].filter(([path]) => path.startsWith(prefix)).map(([path, bytes]) => ({ path: path.slice(prefix.length), bytes }));
+  return writeArtifactSet(directories, files, resultDir, limits, expired);
 }
 
 const yieldToHost = () => new Promise<void>(resolve => setImmediate(resolve));
@@ -562,24 +464,10 @@ export async function runWasmJob(options: RunWasmJobOptions): Promise<JobResult>
   options.signal?.addEventListener("abort", cancel, { once: true });
   try {
     if (options.signal?.aborted) throw new SandboxError("CANCELLED", "Job cancelled before execution");
-    const setupExpired = () => new SandboxError("SETUP_TIMEOUT", "Sandbox setup exceeded its deadline");
-    // Setup is timed from admission. Until the operator policy is known, the
-    // v1 maximum bounds it: a policy may only lower that value.
-    let setupDeadline = started + DEFAULT_SANDBOX_POLICY.fixed.setupTimeoutMs;
-    const beforeSetupDeadline = async <T>(work: Promise<T>): Promise<T> => {
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      try {
-        return await Promise.race([work, new Promise<never>((_, reject) => { timer = setTimeout(() => reject(setupExpired()), Math.max(0, setupDeadline - performance.now())); })]);
-      } finally { clearTimeout(timer); }
-    };
-    const policy: SandboxPolicy = options.policy ? validatePolicy(await beforeSetupDeadline(readOperatorJSON(options.policy))) : DEFAULT_SANDBOX_POLICY;
-    setupDeadline = Math.min(setupDeadline, started + policy.fixed.setupTimeoutMs);
-    if (performance.now() >= setupDeadline) throw setupExpired();
-    const request = typeof options.request === "string" ? await beforeSetupDeadline(readRequest(options.request, policy.fixed.requestBytes)) : validateRequest(options.request);
-    if (typeof options.request !== "string" && Buffer.byteLength(JSON.stringify(request)) > policy.fixed.requestBytes) throw new SandboxError("POLICY_DENIED", "Encoded request exceeds the operator policy");
-    limits = resolveLimits(request, policy); result.effectiveLimits = limits; result.policyDigest = digestJSON(policy);
-    setupDeadline = Math.min(setupDeadline, started + limits.setupTimeoutMs);
-    if (performance.now() >= setupDeadline) throw setupExpired();
+    const admitted = await admitJob(options, result, started);
+    const { request, setupExpired, beforeSetupDeadline } = admitted;
+    const setupDeadline = admitted.setupDeadline;
+    limits = admitted.limits;
     result.phase = "preparing";
     const decoded = decodeJobFiles(request, limits);
     result.codeDigest = decoded.codeDigest; result.inputsDigest = decoded.inputsDigest;
@@ -685,27 +573,7 @@ export async function runWasmJob(options: RunWasmJobOptions): Promise<JobResult>
     if (executionStarted === undefined) result.metrics.prepareMs = Math.round(performance.now() - started);
     const finalizationStarted = performance.now();
     if (memory) result.metrics.memoryPeakBytes = memory.buffer.byteLength;
-    if (output) {
-      for (const [index, stream] of [result.stdout, result.stderr].entries()) {
-        const bytes = Buffer.concat(output.chunks[index as 0 | 1]);
-        try {
-          await writeExclusive(join(options.resultDir, stream.file), bytes, 0o600);
-          stream.bytes = bytes.length; stream.truncated = output.truncated[index]!; stream.sha256 = sha256(bytes);
-        } catch (error) {
-          // As in the Linux supervisor: describe what the file actually holds,
-          // never the bytes that were meant to be written.
-          result.finalizationErrors.push({ code: "CLEANUP_INCOMPLETE", message: `Output stream ${stream.file}: ${message(error)}` });
-          stream.truncated = true;
-          try {
-            const handle = await open(join(options.resultDir, stream.file), constants.O_RDONLY | constants.O_NOFOLLOW);
-            try { const retained = await handle.readFile(); stream.bytes = retained.length; stream.sha256 = sha256(retained); }
-            finally { await handle.close(); }
-          } catch (inspectionError) {
-            if ((inspectionError as NodeJS.ErrnoException).code !== "ENOENT") result.finalizationErrors.push({ code: "CLEANUP_INCOMPLETE", message: `Stream metadata: ${message(inspectionError)}` });
-          }
-        }
-      }
-    }
+    if (output) await writeStreamFiles(options.resultDir, result, output);
     if (fs && limits && executionStarted !== undefined) {
       const collectionDeadline = finalizationStarted + limits.finalizationTimeoutMs;
       try { result.artifacts = await collectVirtualArtifacts(fs, options.resultDir, limits, () => performance.now() >= collectionDeadline); result.artifactsComplete = true; }

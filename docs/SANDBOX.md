@@ -12,6 +12,11 @@ and produces the same result layout without Linux, root, or an image. It runs
 JavaScript in an in-process QuickJS engine with a minimal file API; it is not
 Bun-compatible and has a different, weaker trust model.
 
+An experimental [unkernel backend](SANDBOX_UNKERNEL.md) also accepts the same
+request and result layout. It boots a fresh Linux kernel compiled to WebAssembly
+per job inside the bunc process and runs real Bun from local guest files; it is
+verified on macOS arm64 only and is not an isolation boundary either.
+
 This is laboratory software for trusted, operator-approved images on disposable
 Linux hosts. Namespaces share the outer Linux kernel. The implementation and
 its native fork bootstrap have not undergone a security audit. Do not use this

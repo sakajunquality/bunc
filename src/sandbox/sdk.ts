@@ -157,3 +157,46 @@ export function createWasmRunner(input: WasmRunnerOptions): Runner {
     },
   });
 }
+
+export interface UnkernelRunnerOptions {
+  resultsRoot: string;
+  /** Local guest root file system image, such as unkernel's Debian erofs image. */
+  guestImage: string;
+  /** Local linux-aarch64 `bun` executable that runs inside the guest. */
+  guestBun: string;
+  /** Optional operator policy file; the default v1 policy applies otherwise. */
+  policy?: string;
+  /**
+   * Absolute path of the `unkernel` package directory to load, and the only
+   * one used. Default: the first `node_modules/unkernel` above bunc's own
+   * files; the working directory is never searched.
+   */
+  unkernelPackage?: string;
+}
+
+/**
+ * Create an in-process runner for the experimental unkernel backend: real Bun
+ * in a fresh Linux kernel compiled to WebAssembly, booted per job. It needs
+ * the optional `unkernel` package and JSPI, downloads nothing, and is not an
+ * isolation boundary; see docs/SANDBOX_UNKERNEL.md.
+ */
+export function createUnkernelRunner(input: UnkernelRunnerOptions): Runner {
+  for (const [name, value] of Object.entries({ resultsRoot: input.resultsRoot, guestImage: input.guestImage, guestBun: input.guestBun })) {
+    if (typeof value !== "string" || !isAbsolute(value) || value.includes("\0")) throw new TypeError(`${name} must be an absolute path`);
+  }
+  if (input.policy !== undefined && (typeof input.policy !== "string" || !isAbsolute(input.policy) || input.policy.includes("\0"))) throw new TypeError("policy must be an absolute path");
+  if (input.unkernelPackage !== undefined && (typeof input.unkernelPackage !== "string" || !isAbsolute(input.unkernelPackage) || input.unkernelPackage.includes("\0"))) throw new TypeError("unkernelPackage must be an absolute path");
+  const options = Object.freeze({ ...input });
+  return Object.freeze({
+    async run(requestValue: JobRequest, runOptions: RunOptions = {}): Promise<RunnerResult> {
+      const request = validateRequest(requestValue);
+      if (runOptions.signal?.aborted) throw new SandboxInfrastructureError("SUPERVISOR_INTERRUPTED", "The sandbox request was already cancelled", { cause: runOptions.signal.reason });
+      await mkdir(options.resultsRoot, { recursive: true, mode: 0o700 });
+      const resultDir = join(options.resultsRoot, randomUUID());
+      const { runUnkernelJob } = await import("./unkernel.ts");
+      const result = await runUnkernelJob({ request, policy: options.policy, resultDir, guestImage: options.guestImage, guestBun: options.guestBun, unkernelPackage: options.unkernelPackage, signal: runOptions.signal });
+      try { return { ...validateJobResult(result), resultDirectory: resultDir }; }
+      catch (error) { throw new SandboxInfrastructureError("INVALID_RESULT", "The unkernel backend produced an invalid result", { cause: error }); }
+    },
+  });
+}

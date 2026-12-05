@@ -22,6 +22,11 @@ An [experimental WebAssembly backend](docs/SANDBOX_WASM.md) runs the same reques
 contract as JavaScript in an in-process QuickJS engine without privileges. It is
 tested on macOS arm64 and Linux arm64 (in a container), is unsupported on
 Windows, and is neither Bun-compatible nor an isolation boundary.
+An [experimental unkernel backend](docs/SANDBOX_UNKERNEL.md) runs the same
+contract with real Bun inside a fresh Linux kernel compiled to WebAssembly,
+booted per job in-process from operator-supplied local guest files. It uses the
+pre-release, optional `unkernel` package, is verified on macOS arm64 only, and is
+not an isolation boundary.
 
 ## Quick start on macOS
 
