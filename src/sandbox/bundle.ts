@@ -46,24 +46,33 @@ async function readExact(path: string, expected: Expected, label: string, maxByt
 
 /**
  * Read a finished result directory into an in-memory tar archive (ustar, with
- * pax headers for long names). It contains exactly the directory's files and
- * directories, named relative to it, in byte order of their paths, with fixed
- * owner, mode, and time so equal bundles give equal archives. Anything that is
- * not a regular file or directory, any file the result does not list, and any
- * listed file whose size or SHA-256 differs is refused with a BundleError.
+ * pax headers for long names). The directory's own result.json is the sole
+ * authority for its contents: it must be a valid result equal to the one the
+ * runner returned, and the archive then holds exactly result.json, the stream
+ * files, and the artifacts it lists (with their directories), each with the
+ * recorded size and SHA-256. Entries are in byte order of their paths, with
+ * fixed owner, mode, and time so equal bundles give equal archives. Anything
+ * else (another file, a link, a special file, a mismatch) is a BundleError.
  */
-export async function packResultBundle(resultDir: string, result: JobResult): Promise<Uint8Array<ArrayBuffer>> {
+export async function packResultBundle(resultDir: string, returned: JobResult): Promise<Uint8Array<ArrayBuffer>> {
+  const root = await lstat(resultDir);
+  if (!root.isDirectory() || root.isSymbolicLink()) throw new BundleError("The result directory is not a directory");
+  const written = await readExact(join(resultDir, "result.json"), { present: false }, "result.json", RESULT_CAPACITY_DEFAULTS.metadataReserveBytes)
+    .catch(error => { throw error instanceof BundleError ? error : new BundleError("result.json cannot be read"); });
+  let result: JobResult;
+  try { result = validateJobResult(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(written))); }
+  catch { throw new BundleError("result.json is not a valid result"); }
+  const { resultDirectory: _, ...returnedResult } = returned as JobResult & { resultDirectory?: string };
+  if (!Bun.deepEquals(result, returnedResult)) throw new BundleError("result.json does not equal the returned result");
+
   const expected = new Map<string, Expected>([
-    ["result.json", { present: false }],
     [result.stdout.file, { bytes: result.stdout.bytes, sha256: result.stdout.sha256, present: false }],
     [result.stderr.file, { bytes: result.stderr.bytes, sha256: result.stderr.sha256, present: false }],
   ]);
   for (const artifact of result.artifacts) expected.set(artifact.file, { bytes: artifact.bytes, sha256: artifact.sha256, present: false });
 
-  const root = await lstat(resultDir);
-  if (!root.isDirectory() || root.isSymbolicLink()) throw new BundleError("The result directory is not a directory");
   const entries: Entry[] = [];
-  let total = 0;
+  let total = written.byteLength;
   const walk = async (relative: string, depth: number): Promise<void> => {
     if (depth > MAX_PATH_DEPTH + 1) throw new BundleError("The result directory is too deep");
     for (const name of await readdir(relative ? join(resultDir, relative) : resultDir)) {
@@ -74,6 +83,8 @@ export async function packResultBundle(resultDir: string, result: JobResult): Pr
         if (path !== "artifacts" && !path.startsWith("artifacts/")) throw new BundleError(`Unexpected directory in the result: ${path}`);
         entries.push({ path, type: "directory" });
         await walk(path, depth + 1);
+      } else if (info.isFile() && path === "result.json") {
+        entries.push({ path, type: "file", data: written });
       } else if (info.isFile()) {
         const want = expected.get(path);
         if (!want) throw new BundleError(`Unexpected file in the result: ${path}`);
@@ -90,12 +101,6 @@ export async function packResultBundle(resultDir: string, result: JobResult): Pr
     // A stream file is optional only if the result records it as empty.
     if (!want.present && !((path === result.stdout.file || path === result.stderr.file) && want.bytes === 0)) throw new BundleError(`The result lists a missing file: ${path}`);
   }
-  const written = entries.find(entry => entry.path === "result.json")!;
-  let onDisk: JobResult;
-  try { onDisk = validateJobResult(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(written.data))); }
-  catch { throw new BundleError("result.json is not a valid result"); }
-  if (onDisk.runId !== result.runId || onDisk.outcome !== result.outcome) throw new BundleError("result.json does not match the returned result");
-
   return encodeTar(entries.sort(order));
 }
 

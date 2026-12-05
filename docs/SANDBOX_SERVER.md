@@ -64,7 +64,9 @@ await server.stop();
 
 ### `GET /healthz`
 
-`200`, `text/plain`, body `ok`. It does not check the backend. On Cloud Run,
+`200`, `text/plain`, body `ok`. It does not check the backend. After the
+server failed to remove a job's results (see [Unhealthy](#unhealthy)) it is
+`503` with body `unhealthy`. On Cloud Run,
 paths ending in `z` may be reserved by the platform's front end and not reach
 the container; use it as a container probe there, not from outside.
 
@@ -79,17 +81,21 @@ The request is `Content-Type: application/json` (an optional
 | --- | --- | --- |
 | 200 | `application/x-tar` result bundle; header `X-Bunc-Outcome: <result.outcome>` | The backend produced a result, whatever its outcome: `succeeded`, `failed`, `timed_out`, `rejected` (for example a policy refusal), `setup_failed`, and so on |
 | 400 | `{"error":"INVALID_REQUEST","message":...}` | Not UTF-8 JSON, not a valid job request (the message is the validator's), or fewer bytes than `Content-Length` |
+| 408 | `{"error":"REQUEST_TIMEOUT",...}` | The whole body did not arrive within 30 s of the start of the read (`bodyTimeoutMs`). The connection is closed and the server is free again |
 | 411 | `{"error":"PAYLOAD_TOO_LARGE",...}` | No `Content-Length`, or a `Transfer-Encoding` (chunked bodies are refused) |
 | 413 | `{"error":"PAYLOAD_TOO_LARGE",...}` | `Content-Length` above 8 MiB (refused before reading), or more bytes arrive than allowed |
 | 415 | `{"error":"UNSUPPORTED_MEDIA_TYPE",...}` | Content type missing or not `application/json` |
 | 429 | `{"error":"BUSY",...}`, `Retry-After: 1` | A job is already running in this process. Retrying is safe: nothing ran |
 | 500 | `{"error":"INVALID_RESULT" or "INTERNAL",...}` | The runner failed, or its result directory did not hold exactly the bundle its result describes |
 | 503 | `{"error":"SPAWN_FAILED" or "SUPERVISOR_INTERRUPTED",...}` | The runner could not start, or the job was interrupted without a result |
+| 503 | `{"error":"SHUTTING_DOWN",...}` | The server stopped while the body was still being read; nothing ran |
+| 503 | `{"error":"UNHEALTHY",...}` | The server could not remove an earlier job's results and takes no more jobs |
 | 404, 405 | `{"error":"NOT_FOUND"}`, `{"error":"METHOD_NOT_ALLOWED"}` | Other paths and methods |
 
 Error codes other than the HTTP-level ones (`INVALID_REQUEST`,
-`PAYLOAD_TOO_LARGE`, `UNSUPPORTED_MEDIA_TYPE`, `BUSY`) are the codes of
-`SandboxInfrastructureError`, or `INTERNAL`. Error messages are fixed texts or
+`PAYLOAD_TOO_LARGE`, `REQUEST_TIMEOUT`, `UNSUPPORTED_MEDIA_TYPE`, `BUSY`,
+`SHUTTING_DOWN`, `UNHEALTHY`) are the codes of `SandboxInfrastructureError`, or
+`INTERNAL`. Error messages are fixed texts or
 the request validator's message: they never include host paths, causes, or
 stack traces. The server log has the detail.
 
@@ -105,9 +111,11 @@ named relative to it: `result.json`, `stdout.bin`, `stderr.bin`, and
 (`artifacts/`, and its subdirectories). Before archiving, the server checks
 that every file is a regular file or directory, that the file set is exactly
 `result.json`, the two stream files, and the artifacts that `result.json`
-lists, that each listed file has the recorded size and SHA-256, and that
-`result.json` is valid and is the result the runner returned; anything else is
-a `500 INVALID_RESULT`.
+lists, and that each listed file has the recorded size and SHA-256. The
+`result.json` on disk is the authority for what goes in: it must pass
+`validateJobResult` and equal the result the runner returned (tested with a
+runner whose `result.json` omits an artifact it returned). Anything else is a
+`500 INVALID_RESULT`.
 
 The archive is POSIX ustar, with a pax header for a name that does not fit
 (artifact paths may be up to 240 bytes). Names are relative, never absolute or
@@ -124,38 +132,70 @@ enforces), plus tar headers.
 
 ## Cancellation and shutdown
 
-If the client disconnects while the job runs, the server aborts the job
-through the runner's `AbortSignal`, discards whatever the runner returns, and
-removes the result directory (tested with a client that aborts its request).
-How quickly the backend stops is the backend's: the wasm backend checks
-between engine job batches, so a synchronous loop runs until its deadline.
+When a client disconnect reaches the server while the job runs, the server
+aborts the job through the runner's `AbortSignal`, discards whatever the
+runner returns, and removes the result directory (tested with a client that
+aborts a direct connection). How quickly the backend stops is the backend's:
+the wasm backend checks between engine job batches, so a synchronous loop
+runs until its deadline.
 
-`stop()` (and `SIGTERM`/`SIGINT` for the CLI) stops accepting requests,
-aborts a running job, and waits for it; that job's client receives the bundle
+The disconnect has to reach the server. Behind a proxy that does not pass it
+on, the job runs to its end and the bundle is discarded unseen. Cloud Run's
+default HTTP/1 path between its front end and the container is such a proxy:
+Google documents that HTTP/1 client disconnects are not propagated to the
+container. There, the job's own `timeoutMs` (with the setup and finalization
+deadlines) is what bounds the work, and a caller that gives up and retries
+can run the same job twice. Callers should therefore not retry a failed or
+timed-out request blindly: only the `4xx` answers and `503 SHUTTING_DOWN` or
+`503 UNHEALTHY` mean the job did not run (`429` is the one worth retrying). Cloud
+Run's `--use-http2` (end-to-end HTTP/2) does not help this server: it needs
+the container to speak cleartext HTTP/2 (h2c), and `Bun.serve` in Bun 1.4.4
+does not (an h2c prior-knowledge request from curl failed).
+
+A request body must arrive completely within 30 s of the start of the read
+(`bodyTimeoutMs`); otherwise the server answers `408` and is free again, so a
+stalled upload cannot hold the only job slot.
+
+`stop()` (and `SIGTERM`/`SIGINT` for the CLI) stops accepting requests and
+aborts whatever is in progress. A body still being read is abandoned at once
+(its client gets `503 SHUTTING_DOWN`; tested to finish promptly with a stalled
+upload). A running job is aborted and awaited; its client receives the bundle
 with outcome `cancelled` if the backend produced one. On Cloud Run, an
 instance gets `SIGTERM` and 10 seconds before it is killed.
+
+## Unhealthy
+
+If removing a job's result directory fails, the server marks itself
+unhealthy for the rest of its life: `/healthz` answers `503` and `/run`
+answers `503 {"error":"UNHEALTHY"}`, so that a health check or the caller
+stops sending it work (tested with a directory that cannot be removed). The
+job's own response is not changed. Restart the process to clear it, and
+inspect `--results-dir`, which may still hold that job's code and results.
 
 ## Logs
 
 Each request to `/run` produces one JSON line on stdout with `severity` and
-`message` (Cloud Logging reads both): the HTTP status, the outcome, phase,
+`message` (Cloud Logging reads both): the HTTP status, the error code, the outcome, phase,
 reason code, exit code or signal, `limitsHit`, cleanup, artifact count,
 stdout and stderr byte counts, the result's `metrics`, network usage counts
 when the job used the proxy, the request and bundle sizes, and timings
 (`readMs`, `runMs`, `packMs`, `totalMs`). Lines never contain the job's code,
-inputs, output, artifacts, or URLs. Failure lines add the error's name and
-message, which may name host paths. The server also logs start and stop.
+inputs, output, artifacts, or URLs. Failure lines add only the error's code
+and class (such as `SandboxInfrastructureError`), never its message, which a
+runner may have filled with job data; a failed removal adds the system error
+code (such as `EACCES`). The server also logs start and stop.
 
 ## Limits
 
 - One job per process; `429` otherwise. Run one request per instance (Cloud
   Run `--concurrency 1`).
-- Request body: 8 MiB. Response: the bundle, as bounded above.
+- Request body: 8 MiB, received within 30 s. Response: the bundle, as bounded
+  above.
 - The job's own limits come from the request and the operator policy, as for
   `sandbox run`.
-- The server sets no request deadline of its own and disables Bun's idle
-  timeout, since a job can take a minute without sending bytes (setup up to
-  30 s, run up to 30 s, finalization up to 5 s under the default policy). Rely
-  on the platform's request timeout.
+- Apart from the body deadline, the server sets no request deadline of its
+  own and disables Bun's idle timeout, since a job can take a minute without
+  sending bytes (setup up to 30 s, run up to 30 s, finalization up to 5 s
+  under the default policy). Rely on the platform's request timeout.
 - Leftover job directories from a crashed process are not removed at start.
   On Cloud Run `/tmp` is in memory and goes away with the instance.

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtemp, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { extract } from "tar-stream";
@@ -16,10 +16,10 @@ afterEach(async () => {
 });
 async function directory() { const path = await mkdtemp(join(tmpdir(), "bunc-server-")); temporary.push(path); return path; }
 
-async function start(runner?: (root: string) => Runner) {
+async function start(runner?: (root: string) => Runner, extra: { bodyTimeoutMs?: number } = {}) {
   const resultsRoot = join(await directory(), "results");
   const logs: SandboxServerLogRecord[] = [];
-  const server = await createSandboxServer({ runner: runner ?? (root => createWasmRunner({ resultsRoot: root })), resultsRoot, port: 0, log: record => logs.push(record) });
+  const server = await createSandboxServer({ runner: runner ?? (root => createWasmRunner({ resultsRoot: root })), resultsRoot, port: 0, log: record => logs.push(record), ...extra });
   servers.push(server);
   return { server, resultsRoot, logs, url: (path: string) => new URL(path, server.url) };
 }
@@ -274,7 +274,8 @@ test("maps runner failures to 500/503 without host paths or stack traces", async
     expect(JSON.parse(text)).toEqual({ error: code, message: expect.any(String) });
     expect(text).not.toContain(hostPath);
     expect(text).not.toContain(" at ");
-    expect(logs.find(record => record.message === "sandbox job failed")).toMatchObject({ severity: "ERROR", status, error: code });
+    expect(logs.find(record => record.message === "sandbox job failed")).toMatchObject({ severity: "ERROR", status, error: code, errorClass: error instanceof SandboxInfrastructureError ? "SandboxInfrastructureError" : "Error" });
+    expect(JSON.stringify(logs)).not.toContain(hostPath);
     expect(await readdir(resultsRoot)).toEqual([]);
   }
 });
@@ -297,6 +298,74 @@ test("refuses a result directory with links or unlisted files as INVALID_RESULT"
     expect(await response.json()).toMatchObject({ error: "INVALID_RESULT" });
     expect(await readdir(resultsRoot)).toEqual([]);
   }
+});
+
+test("the on-disk result.json decides the bundle: a result it does not equal is INVALID_RESULT", async () => {
+  // The runner returns a result listing an artifact that result.json, rewritten, does not list.
+  const { url, resultsRoot } = await start(root => ({
+    async run(request, options) {
+      const result = await createWasmRunner({ resultsRoot: root }).run(request, options);
+      const path = join(result.resultDirectory, "result.json");
+      const written = JSON.parse(await readFile(path, "utf8"));
+      await writeFile(path, JSON.stringify({ ...written, artifacts: [] }));
+      return result;
+    },
+  }));
+  const response = await post(url("/run"), { schemaVersion: 1, code: "await Bun.write('/output/hidden.txt', 'h')" });
+  expect(response.status).toBe(500);
+  expect(await response.json()).toMatchObject({ error: "INVALID_RESULT" });
+  expect(await readdir(resultsRoot)).toEqual([]);
+});
+
+test("a stalled request body gets 408 within the body deadline and frees the server", async () => {
+  const { server, url, logs } = await start(undefined, { bodyTimeoutMs: 300 });
+  const started = performance.now();
+  const answer = await rawRequest(server.port, `POST /run HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{`);
+  expect(answer).toStartWith("HTTP/1.1 408");
+  expect(answer).toContain(`"error":"REQUEST_TIMEOUT"`);
+  expect(performance.now() - started).toBeLessThan(3_000);
+  expect(logs.find(record => record.status === 408)).toMatchObject({ severity: "WARNING", error: "REQUEST_TIMEOUT" });
+  expect((await post(url("/run"), { schemaVersion: 1, code: "1" })).status).toBe(200);
+});
+
+test("stop during a stalled body read finishes promptly", async () => {
+  const { server, logs } = await start(() => { throw new Error("runner must not be created"); });
+  servers.splice(servers.indexOf(server), 1);
+  let received = "";
+  const socket = await Bun.connect({ hostname: "127.0.0.1", port: server.port, socket: { data(_socket, data) { received += Buffer.from(data).toString("latin1"); } } });
+  socket.write(`POST /run HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{`);
+  for (let attempt = 0; attempt < 100 && !logs.some(record => record.message === "sandbox server listening"); attempt++) await Bun.sleep(10);
+  await Bun.sleep(200);
+  const started = performance.now();
+  await server.stop();
+  expect(performance.now() - started).toBeLessThan(2_000);
+  expect(logs.find(record => record.status === 503)).toMatchObject({ error: "SHUTTING_DOWN" });
+  for (let attempt = 0; attempt < 50 && !received; attempt++) await Bun.sleep(20);
+  expect(received).toStartWith("HTTP/1.1 503");
+  socket.end();
+});
+
+test("a job whose results cannot be removed makes the server unhealthy", async () => {
+  const locked: string[] = [];
+  const { url, logs } = await start(root => ({
+    async run() {
+      // A directory without write permission: its file cannot be unlinked.
+      const sub = join(root, "locked");
+      await mkdir(sub, { recursive: true }); await writeFile(join(sub, "file"), "x"); await chmod(sub, 0o500);
+      locked.push(sub);
+      throw new SandboxInfrastructureError("INVALID_RESULT", "no result");
+    },
+  }));
+  try {
+    expect((await post(url("/run"), { schemaVersion: 1, code: "1" })).status).toBe(500);
+    expect(logs.find(record => record.message.includes("not removed"))).toMatchObject({ severity: "ERROR", errno: expect.stringMatching(/^E[A-Z]+$/) });
+    const health = await fetch(url("/healthz"));
+    expect(health.status).toBe(503);
+    expect(await health.text()).toBe("unhealthy");
+    const refused = await post(url("/run"), { schemaVersion: 1, code: "1" });
+    expect(refused.status).toBe(503);
+    expect(await refused.json()).toMatchObject({ error: "UNHEALTHY" });
+  } finally { for (const path of locked) await chmod(path, 0o700); }
 });
 
 test("refuses a result outside the job's results root", async () => {

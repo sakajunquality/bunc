@@ -13,6 +13,8 @@ import { SandboxInfrastructureError, type Runner } from "./sdk.ts";
 
 /** Request body cap of the v1 HTTP contract. */
 export const SERVER_MAX_REQUEST_BYTES = 8 * 1024 * 1024;
+/** Default time allowed for receiving the whole request body. */
+export const SERVER_BODY_TIMEOUT_MS = 30_000;
 
 export interface SandboxServerLogRecord {
   severity: "INFO" | "WARNING" | "ERROR";
@@ -33,6 +35,11 @@ export interface SandboxServerOptions {
   port?: number;
   /** Listen address. Default 127.0.0.1. */
   hostname?: string;
+  /**
+   * Time allowed for receiving the whole request body, from the start of the
+   * read. Default 30 s. A slower or stalled upload gets 408 and frees the server.
+   */
+  bodyTimeoutMs?: number;
   /** Receives one record per request to /run and lifecycle events. Default: one JSON line on stdout. */
   log?: (record: SandboxServerLogRecord) => void;
 }
@@ -40,11 +47,14 @@ export interface SandboxServerOptions {
 export interface SandboxServer {
   readonly url: URL;
   readonly port: number;
-  /** Stop accepting requests, cancel a running job (its client still gets the cancelled bundle), and close. */
+  /**
+   * Stop accepting requests, cancel a body read or a running job (that job's
+   * client still gets the cancelled bundle), and close.
+   */
   stop(): Promise<void>;
 }
 
-type ErrorCode = "INVALID_REQUEST" | "PAYLOAD_TOO_LARGE" | "UNSUPPORTED_MEDIA_TYPE" | "BUSY" | "NOT_FOUND" | "METHOD_NOT_ALLOWED" | SandboxInfrastructureError["code"] | "INTERNAL";
+type ErrorCode = "INVALID_REQUEST" | "PAYLOAD_TOO_LARGE" | "UNSUPPORTED_MEDIA_TYPE" | "BUSY" | "NOT_FOUND" | "METHOD_NOT_ALLOWED" | "REQUEST_TIMEOUT" | "SHUTTING_DOWN" | "UNHEALTHY" | SandboxInfrastructureError["code"] | "INTERNAL";
 
 /** Fixed texts: error bodies never carry host paths, causes, or stack traces. */
 const infrastructureMessages: Record<SandboxInfrastructureError["code"] | "INTERNAL", string> = {
@@ -69,23 +79,50 @@ function isJsonContentType(value: string | null): boolean {
 const defaultLog = (record: SandboxServerLogRecord) => { process.stdout.write(JSON.stringify({ time: new Date().toISOString(), ...record }) + "\n"); };
 const elapsed = (since: number) => Math.round(performance.now() - since);
 
-/** Read at most `length` bytes, which must also be exactly what arrives. */
-async function readBody(request: Request, length: number): Promise<{ body: Uint8Array } | { status: 400 | 413 }> {
+type BodyRead = { body: Uint8Array } | { status: 400 | 413 } | { aborted: true };
+
+/**
+ * Read at most `length` bytes, which must also be exactly what arrives. When
+ * `signal` aborts (deadline, shutdown, or disconnect) the read is abandoned at
+ * once and the stream cancelled without waiting for it.
+ */
+async function readBody(request: Request, length: number, signal: AbortSignal): Promise<BodyRead> {
   if (!request.body) return { body: new Uint8Array(0) };
   const reader = request.body.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
+  const { promise: aborted, resolve: abort } = Promise.withResolvers<"aborted">();
+  const onAbort = () => abort("aborted");
+  signal.addEventListener("abort", onAbort, { once: true });
+  if (signal.aborted) onAbort();
   try {
     while (true) {
-      const item = await reader.read();
+      const item = await Promise.race([reader.read(), aborted]);
+      if (item === "aborted") { reader.cancel().catch(() => {}); return { aborted: true }; }
       if (item.done) break;
       total += item.value.byteLength;
-      if (total > length || total > SERVER_MAX_REQUEST_BYTES) { await reader.cancel().catch(() => {}); return { status: 413 }; }
+      if (total > length || total > SERVER_MAX_REQUEST_BYTES) { reader.cancel().catch(() => {}); return { status: 413 }; }
       chunks.push(item.value);
     }
-  } finally { reader.releaseLock(); }
+  } finally { signal.removeEventListener("abort", onAbort); }
+  reader.releaseLock();
   if (total !== length) return { status: 400 };
   return { body: Buffer.concat(chunks, total) };
+}
+
+/** Error class names a log line may carry: never a message, which can hold job data. */
+function errorClass(error: unknown): string {
+  if (error instanceof SandboxInfrastructureError) return "SandboxInfrastructureError";
+  if (error instanceof BundleError) return "BundleError";
+  if (error instanceof SandboxError) return "SandboxError";
+  if (error instanceof TypeError) return "TypeError";
+  return error instanceof Error ? "Error" : "non-Error";
+}
+
+/** A Node.js system error code such as EACCES, or undefined. */
+function errnoCode(error: unknown): string | undefined {
+  const code = (error as { code?: unknown } | null)?.code;
+  return typeof code === "string" && /^E[A-Z0-9]{1,15}$/.test(code) ? code : undefined;
 }
 
 /** Start an HTTP server implementing the v1 runner contract (docs/SANDBOX_SERVER.md). */
@@ -94,6 +131,8 @@ export async function createSandboxServer(options: SandboxServerOptions): Promis
   if (typeof options.resultsRoot !== "string" || !isAbsolute(options.resultsRoot) || options.resultsRoot.includes("\0")) throw new TypeError("resultsRoot must be an absolute path");
   const port = options.port ?? 8080;
   if (!Number.isSafeInteger(port) || port < 0 || port > 65_535) throw new TypeError("port must be an integer from 0 to 65535");
+  const bodyTimeoutMs = options.bodyTimeoutMs ?? SERVER_BODY_TIMEOUT_MS;
+  if (!Number.isSafeInteger(bodyTimeoutMs) || bodyTimeoutMs <= 0) throw new TypeError("bodyTimeoutMs must be a positive safe integer");
   const hostname = options.hostname ?? "127.0.0.1";
   if (typeof hostname !== "string" || !hostname) throw new TypeError("hostname must be a non-empty string");
   const resultsRoot = resolve(options.resultsRoot);
@@ -102,6 +141,8 @@ export async function createSandboxServer(options: SandboxServerOptions): Promis
 
   let current: { controller: AbortController; done: Promise<unknown> } | undefined;
   let stopping = false;
+  // Set when a job's results could not be removed; then the server takes no more work.
+  let unhealthy = false;
 
   async function runJob(request: Request, started: number): Promise<Response> {
     const contentLength = request.headers.get("content-length");
@@ -129,8 +170,16 @@ export async function createSandboxServer(options: SandboxServerOptions): Promis
     let phase = performance.now();
     const record: Record<string, unknown> = { requestBytes: length, timings };
     try {
-      const read = await readBody(request, length);
+      const deadline = AbortSignal.timeout(bodyTimeoutMs);
+      const read = await readBody(request, length, AbortSignal.any([controller.signal, deadline]));
       timings.readMs = elapsed(phase);
+      if ("aborted" in read) {
+        if (request.signal.aborted) throw new Error("The client disconnected");
+        const status = controller.signal.aborted ? 503 : 408;
+        const code = status === 503 ? "SHUTTING_DOWN" : "REQUEST_TIMEOUT";
+        log({ severity: "WARNING", message: "sandbox job refused", status, error: code, ...record });
+        return errorResponse(status, code, status === 503 ? "The server is stopping" : `The request body did not arrive within ${bodyTimeoutMs} ms`, { connection: "close" });
+      }
       if ("status" in read) {
         log({ severity: "WARNING", message: "sandbox job refused", status: read.status, error: read.status === 413 ? "PAYLOAD_TOO_LARGE" : "INVALID_REQUEST", ...record });
         return read.status === 413 ? errorResponse(413, "PAYLOAD_TOO_LARGE", `The request body exceeds ${SERVER_MAX_REQUEST_BYTES} bytes`) : errorResponse(400, "INVALID_REQUEST", "The request body does not match its Content-Length");
@@ -169,13 +218,14 @@ export async function createSandboxServer(options: SandboxServerOptions): Promis
       }
       const code = error instanceof SandboxInfrastructureError ? error.code : error instanceof BundleError ? "INVALID_RESULT" : "INTERNAL";
       const status = code === "SPAWN_FAILED" || code === "SUPERVISOR_INTERRUPTED" ? 503 : 500;
-      // The log is the operator's: it may name host paths, but never job code or output.
-      log({ severity: "ERROR", message: "sandbox job failed", status, error: code, detail: error instanceof Error ? `${error.name}: ${error.message}` : String(error), ...record, timings: { ...timings, totalMs: elapsed(started) } });
+      // Only the code and class: an error message can carry job data (code, names, URLs).
+      log({ severity: "ERROR", message: "sandbox job failed", status, error: code, errorClass: errorClass(error), ...record, timings: { ...timings, totalMs: elapsed(started) } });
       return errorResponse(status, code, infrastructureMessages[code]);
     } finally {
       request.signal.removeEventListener("abort", disconnected);
       await rm(jobRoot, { recursive: true, force: true }).catch(error => {
-        log({ severity: "ERROR", message: "sandbox job results not removed", detail: error instanceof Error ? error.message : String(error) });
+        unhealthy = true;
+        log({ severity: "ERROR", message: "sandbox job results not removed; the server is now unhealthy", errorClass: errorClass(error), errno: errnoCode(error) ?? null });
       });
       current = undefined;
       finish();
@@ -196,10 +246,14 @@ export async function createSandboxServer(options: SandboxServerOptions): Promis
       const path = new URL(request.url).pathname;
       if (path === "/healthz") {
         if (request.method !== "GET") return errorResponse(405, "METHOD_NOT_ALLOWED", "Use GET", { allow: "GET" });
-        return new Response("ok", { headers: { "content-type": "text/plain; charset=utf-8" } });
+        return new Response(unhealthy ? "unhealthy" : "ok", { status: unhealthy ? 503 : 200, headers: { "content-type": "text/plain; charset=utf-8" } });
       }
       if (path !== "/run") return errorResponse(404, "NOT_FOUND", "Not found");
       if (request.method !== "POST") return errorResponse(405, "METHOD_NOT_ALLOWED", "Use POST", { allow: "POST" });
+      if (unhealthy) {
+        log({ severity: "WARNING", message: "sandbox job refused", status: 503, error: "UNHEALTHY" });
+        return errorResponse(503, "UNHEALTHY", "The server could not remove an earlier job's results and takes no more jobs");
+      }
       if (!isJsonContentType(request.headers.get("content-type"))) {
         log({ severity: "WARNING", message: "sandbox job refused", status: 415, error: "UNSUPPORTED_MEDIA_TYPE" });
         return errorResponse(415, "UNSUPPORTED_MEDIA_TYPE", "Content-Type must be application/json");

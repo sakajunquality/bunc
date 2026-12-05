@@ -87,6 +87,15 @@ curl -sS -o bundle.tar -D - \
 mkdir bundle && tar -xf bundle.tar -C bundle && cat bundle/result.json
 ```
 
+Cloud Run's default HTTP/1 path does not pass a client disconnect on to the
+container, so a job whose caller gives up keeps running until its own
+`timeoutMs` (plus setup and finalization) ends it; choose `timeoutMs` with
+that in mind. Do not retry blindly after a timeout or a `5xx`: the job may
+have run, and may still be running. Only the `4xx` answers,
+`503 SHUTTING_DOWN`, and `503 UNHEALTHY` mean it did not run. `--use-http2` is not an option for this
+image: it needs cleartext HTTP/2 in the container, which `Bun.serve` (Bun
+1.4.4) does not speak.
+
 The `X-Bunc-Outcome` response header carries the outcome. A `429` means the
 instance is busy; Cloud Run with `--concurrency 1` normally routes the request
 to another instance or queues it instead. The ID token's audience must be the
