@@ -33,3 +33,19 @@ bun examples/execute/run.ts /trusted/environment.json /trusted/policy.json \
 ```
 
 The caller owns revision; the runner does not call a model or retry implicitly.
+
+On a macOS arm64 or Linux arm64 developer machine (Windows is unsupported),
+[`run-wasm.ts`](run-wasm.ts) runs the same two requests through the experimental
+[WebAssembly backend](../../docs/SANDBOX_WASM.md), with no root or image. Results are written below
+`.bunc-output/execute-wasm/` unless another results root is given:
+
+```sh
+bun examples/execute/run-wasm.ts [/absolute/results/root]
+# Or through the CLI:
+mkdir -p -m 700 .bunc-output/wasm-results
+bun src/runtime.ts sandbox run --experimental-sandbox --backend wasm \
+  --request examples/execute/request.json --result-dir "$PWD/.bunc-output/wasm-results/job-001"
+```
+
+The request's code runs as JavaScript in QuickJS, not in Bun. It works because
+it only uses `Bun.file`, `Bun.write`, and `console.log`.

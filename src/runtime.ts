@@ -15,10 +15,13 @@ import { preparationWorker } from "./sandbox/preparation.ts";
 if (["version", "--version", "-v"].includes(process.argv[2] ?? "")) { console.log(metadata.version); process.exit(0); }
 if (["--help", "-h"].includes(process.argv[2] ?? "")) { console.log("Usage: bunc run /path/to/oci-layout\n       bunc sandbox --help\n       bunc version\nExperimental Linux container runtime powered by Bun. See README.md for requirements."); process.exit(0); }
 if (process.argv[2] === "sandbox" && (process.argv.length === 3 || process.argv.slice(3).some(arg => ["--help", "-h"].includes(arg)))) { console.log(sandboxHelp); process.exit(0); }
-if (process.platform !== "linux" || !["arm64", "x64"].includes(process.arch)) throw new Error("This prototype needs Linux arm64/amd64. Use the macOS experiment launcher.");
+// Sandbox commands enforce their own host requirements: the Linux backend
+// still requires native Linux and root, while the wasm backend needs neither.
+const sandboxCommand = process.argv[2] === "sandbox";
+if (!sandboxCommand && (process.platform !== "linux" || !["arm64", "x64"].includes(process.arch))) throw new Error("This prototype needs Linux arm64/amd64. Use the macOS experiment launcher.");
 if (process.argv[2] === "--sandbox-worker") sandboxWorker(process.argv[3]!);
 if (process.argv[2] === "--sandbox-prepare-worker") await preparationWorker(process.argv[3]!);
-if (process.argv[2] === "sandbox" || process.argv[2] === "--sandbox-supervisor") {
+if (sandboxCommand || process.argv[2] === "--sandbox-supervisor") {
   try { process.exit(await sandboxCli(process.argv.slice(3), process.argv[2] === "--sandbox-supervisor")); }
   catch (error) { console.error(error instanceof Error ? error.message : String(error)); process.exit(2); }
 }

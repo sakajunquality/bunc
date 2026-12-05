@@ -17,7 +17,7 @@ export interface CollectOptions { signal?: AbortSignal }
 
 const sha256 = (data: Uint8Array) => `sha256:${createHash("sha256").update(data).digest("hex")}`;
 
-async function writeExclusive(path: string, bytes: Uint8Array, mode: number): Promise<void> {
+export async function writeExclusive(path: string, bytes: Uint8Array, mode: number): Promise<void> {
   const handle = await open(path, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, mode);
   try {
     let offset = 0;
@@ -41,13 +41,26 @@ function digestInputs(files: readonly { path: string; bytes: Buffer }[]): string
   return `sha256:${hash.digest("hex")}`;
 }
 
-/** Stage immutable job data below an existing private per-run directory. */
-export async function stageJobFiles(root: string, request: JobRequest, limits: EffectiveLimits, options: StageOptions = {}): Promise<StagedJobFiles> {
+export interface DecodedJobFiles {
+  code: Buffer;
+  inputs: { path: string; bytes: Buffer }[];
+  codeDigest: string;
+  inputsDigest: string;
+}
+
+/** Decode request source and inputs under the effective limits. Backend-neutral. */
+export function decodeJobFiles(request: JobRequest, limits: EffectiveLimits): DecodedJobFiles {
   const code = Buffer.from(request.code);
   if (code.length > limits.sourceBytes) throw new SandboxError("POLICY_DENIED", "Source exceeds the effective source limit");
   if ((request.inputs?.length ?? 0) > limits.inputFiles) throw new SandboxError("POLICY_DENIED", "Input count exceeds the effective input limit");
-  const decoded = (request.inputs ?? []).map(input => ({ path: validateRelativePath(input.path, "input path", { depth: limits.pathDepth, bytes: limits.pathBytes }), bytes: decodeInput(input) }));
-  if (decoded.reduce((sum, input) => sum + input.bytes.length, 0) > limits.inputBytes) throw new SandboxError("POLICY_DENIED", "Inputs exceed the effective byte limit");
+  const inputs = (request.inputs ?? []).map(input => ({ path: validateRelativePath(input.path, "input path", { depth: limits.pathDepth, bytes: limits.pathBytes }), bytes: decodeInput(input) }));
+  if (inputs.reduce((sum, input) => sum + input.bytes.length, 0) > limits.inputBytes) throw new SandboxError("POLICY_DENIED", "Inputs exceed the effective byte limit");
+  return { code, inputs, codeDigest: sha256(code), inputsDigest: digestInputs(inputs) };
+}
+
+/** Stage immutable job data below an existing private per-run directory. */
+export async function stageJobFiles(root: string, request: JobRequest, limits: EffectiveLimits, options: StageOptions = {}): Promise<StagedJobFiles> {
+  const { code, inputs: decoded, codeDigest, inputsDigest } = decodeJobFiles(request, limits);
 
   const codeDir = join(root, "code"), inputDir = join(root, "input");
   await mkdir(root, { mode: 0o700 });
@@ -77,7 +90,7 @@ export async function stageJobFiles(root: string, request: JobRequest, limits: E
     await chmod(join(codeDir, "node_modules"), 0o555);
     for (const path of [...directories].sort((a, b) => b.length - a.length)) await chmod(path, 0o555);
     await chmod(codeDir, 0o555);
-    return { codeDir, inputDir, codeDigest: sha256(code), inputsDigest: digestInputs(decoded) };
+    return { codeDir, inputDir, codeDigest, inputsDigest };
   } catch (error) {
     await rm(root, { recursive: true, force: true });
     throw error;

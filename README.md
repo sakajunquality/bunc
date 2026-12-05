@@ -18,6 +18,10 @@ and structured results. Try `bun run test:sandbox:docker` or read the
 [sandbox operator/SDK guide](docs/SANDBOX.md) and
 [JSON transform example](examples/execute/README.md). This shares the Linux
 kernel and is limited to disposable laboratory hosts, not production isolation.
+An [experimental WebAssembly backend](docs/SANDBOX_WASM.md) runs the same request
+contract as JavaScript in an in-process QuickJS engine without privileges. It is
+tested on macOS arm64 and Linux arm64 (in a container), is unsupported on
+Windows, and is neither Bun-compatible nor an isolation boundary.
 
 ## Quick start on macOS
 

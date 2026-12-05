@@ -1,8 +1,8 @@
 import { constants } from "node:fs";
-import { lstat, mkdir, open, opendir, rm, statfs, unlink } from "node:fs/promises";
+import { lstat, mkdir, open, opendir, rename, rm, statfs, unlink, writeFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, parse, resolve } from "node:path";
 import { dlopen } from "bun:ffi";
-import { SandboxError } from "./contract.ts";
+import { SandboxError, type JobResult } from "./contract.ts";
 import type { EffectiveLimits } from "./policy.ts";
 
 const GiB = 1024 ** 3, MiB = 1024 ** 2;
@@ -202,4 +202,24 @@ export async function reserveResultDirectory(resultDir: string, options: ResultC
 export async function releaseResultReservation(resultDir: string): Promise<void> {
   try { await unlink(join(resultDir, reservationName)); }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+}
+
+/** Create empty stream files that the backend never wrote, so every bundle has both. */
+export async function ensureStreamFiles(resultDir: string, result: Pick<JobResult, "stdout" | "stderr">): Promise<void> {
+  for (const stream of [result.stdout, result.stderr]) {
+    try { await writeFile(join(resultDir, stream.file), "", { flag: "wx", mode: 0o600 }); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
+  }
+}
+
+/** Durably write `result.json`, then release the live reservation. */
+export async function publishResult(resultDir: string, result: JobResult): Promise<void> {
+  const temporary = join(resultDir, ".result.json.tmp");
+  const receipt = await open(temporary, "wx", 0o600);
+  try { await receipt.writeFile(JSON.stringify(result, null, 2) + "\n"); await receipt.sync(); }
+  finally { await receipt.close(); }
+  await rename(temporary, join(resultDir, "result.json"));
+  const directory = await open(resultDir, "r");
+  try { await directory.sync(); } finally { await directory.close(); }
+  await releaseResultReservation(resultDir);
 }
