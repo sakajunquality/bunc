@@ -149,12 +149,12 @@ export async function createSandboxServer(options: SandboxServerOptions): Promis
     // A length is required up front, so the cap applies before any body byte is read.
     if (request.headers.has("transfer-encoding") || contentLength === null || !/^[0-9]{1,16}$/.test(contentLength)) {
       log({ severity: "WARNING", message: "sandbox job refused", status: 411, error: "PAYLOAD_TOO_LARGE" });
-      return errorResponse(411, "PAYLOAD_TOO_LARGE", "A Content-Length request body is required");
+      return errorResponse(411, "PAYLOAD_TOO_LARGE", "A Content-Length request body is required", { connection: "close" });
     }
     const length = Number(contentLength);
     if (length > SERVER_MAX_REQUEST_BYTES) {
       log({ severity: "WARNING", message: "sandbox job refused", status: 413, error: "PAYLOAD_TOO_LARGE", requestBytes: length });
-      return errorResponse(413, "PAYLOAD_TOO_LARGE", `The request body exceeds ${SERVER_MAX_REQUEST_BYTES} bytes`);
+      return errorResponse(413, "PAYLOAD_TOO_LARGE", `The request body exceeds ${SERVER_MAX_REQUEST_BYTES} bytes`, { connection: "close" });
     }
     if (current) {
       log({ severity: "WARNING", message: "sandbox job refused", status: 429, error: "BUSY" });
@@ -182,7 +182,7 @@ export async function createSandboxServer(options: SandboxServerOptions): Promis
       }
       if ("status" in read) {
         log({ severity: "WARNING", message: "sandbox job refused", status: read.status, error: read.status === 413 ? "PAYLOAD_TOO_LARGE" : "INVALID_REQUEST", ...record });
-        return read.status === 413 ? errorResponse(413, "PAYLOAD_TOO_LARGE", `The request body exceeds ${SERVER_MAX_REQUEST_BYTES} bytes`) : errorResponse(400, "INVALID_REQUEST", "The request body does not match its Content-Length");
+        return read.status === 413 ? errorResponse(413, "PAYLOAD_TOO_LARGE", `The request body exceeds ${SERVER_MAX_REQUEST_BYTES} bytes`, { connection: "close" }) : errorResponse(400, "INVALID_REQUEST", "The request body does not match its Content-Length", { connection: "close" });
       }
       let job: JobRequest;
       try {

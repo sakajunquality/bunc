@@ -207,6 +207,8 @@ test("requires a Content-Length and enforces the 8 MiB cap before and while read
   const declared = await rawRequest(server.port, `POST /run HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: ${SERVER_MAX_REQUEST_BYTES + 1}\r\n\r\n`);
   expect(declared).toStartWith("HTTP/1.1 413");
   expect(declared).toContain(`"error":"PAYLOAD_TOO_LARGE"`);
+  // The body was not read, so the connection is not kept for another request.
+  expect(declared.toLowerCase()).toContain("connection: close");
   const huge = await rawRequest(server.port, `POST /run HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 1099511627776\r\n\r\n`);
   expect(huge).toStartWith("HTTP/1.1 413");
   expect(huge).toContain(`"error":"PAYLOAD_TOO_LARGE"`);
@@ -427,15 +429,19 @@ test("refuses a result outside the job's results root", async () => {
 });
 
 test("stop cancels a running job and its client receives the cancelled bundle", async () => {
-  const { server, url } = await start();
+  const { server, url, resultsRoot } = await start();
   servers.splice(servers.indexOf(server), 1);
   const pending = post(url("/run"), { schemaVersion: 1, code: "while (true) await 1;", limits: { timeoutMs: 30_000 } });
-  await Bun.sleep(300);
+  // Stop only once the runner has started the job (its result directory exists);
+  // a stop before that is a refusal (503 SHUTTING_DOWN), not a cancellation.
+  while ((await readdir(resultsRoot)).length === 0) await Bun.sleep(10);
+  await Bun.sleep(100);
   await server.stop();
   const response = await pending;
   expect(response.status).toBe(200);
   expect(response.headers.get("x-bunc-outcome")).toBe("cancelled");
-  await expect(fetch(url("/healthz"))).rejects.toThrow();
+  // A new connection, not one fetch kept from the run request.
+  await expect(Bun.connect({ hostname: url("/").hostname, port: Number(url("/").port), socket: { data() {} } })).rejects.toThrow();
 }, 20_000);
 
 test("validates its options", async () => {
