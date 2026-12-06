@@ -16,6 +16,8 @@ export const sandboxHelp = `Usage:
   bunc sandbox run --experimental-sandbox --environment FILE --request FILE --result-dir PATH [--policy FILE] [--state-root PATH] [--cgroup-parent PATH]
   bunc sandbox run --experimental-sandbox --backend wasm --request FILE --result-dir PATH [--policy FILE]
   bunc sandbox run --experimental-sandbox --backend unkernel --request FILE --result-dir PATH [--policy FILE] --guest-image FILE --guest-bun FILE [--unkernel-package DIR] [--allow-network]
+  bunc sandbox serve --experimental-sandbox --backend wasm|unkernel --results-dir PATH [--port N] [--hostname ADDR] [--policy FILE]
+      [--guest-image FILE --guest-bun FILE [--unkernel-package DIR] [--allow-network]]
   bunc sandbox gc --experimental-sandbox [--state-root PATH] [--cgroup-parent PATH]
   bunc sandbox cache --experimental-sandbox [--state-root PATH] [--remove KEY]
 
@@ -32,6 +34,9 @@ or only from an absolute --unkernel-package DIR (never from the working director
 only; not an isolation boundary.
 --allow-network (unkernel only, experimental) lets requests use request.network: HTTPS to
 allowlisted hosts through a proxy in the bunc process. Without it such requests are rejected.
+serve (experimental) answers POST /run with one job's result bundle as a tar archive, one job
+at a time (docs/SANDBOX_SERVER.md). It authenticates nobody: put it behind an authenticating
+proxy. It listens on 127.0.0.1:8080 unless --hostname/--port say otherwise.
 `;
 
 /** CLI exit status shared by every backend; the SDK checks the same mapping. */
@@ -63,6 +68,30 @@ async function runInProcessCli(backend: "wasm" | "unkernel", values: InProcessVa
   } finally { process.off("SIGTERM", cancel); process.off("SIGINT", cancel); }
 }
 
+type ServeValues = InProcessValues & { "results-dir"?: string; port?: string; hostname?: string };
+
+async function serveCli(backend: "wasm" | "unkernel", values: ServeValues): Promise<number> {
+  if (values.request !== undefined || values["result-dir"] !== undefined) throw new Error("serve takes jobs over HTTP; it does not accept --request or --result-dir");
+  if (!values["results-dir"]) throw new Error("serve requires --results-dir");
+  if (backend === "unkernel" && (!values["guest-image"] || !values["guest-bun"])) throw new Error("serve --backend unkernel requires --guest-image and --guest-bun");
+  const unkernelPackage = values["unkernel-package"];
+  if (unkernelPackage !== undefined && (!isAbsolute(unkernelPackage) || unkernelPackage.includes("\0"))) throw new Error("--unkernel-package must be an absolute path");
+  if (values.port !== undefined && !/^[0-9]{1,5}$/.test(values.port)) throw new Error("--port must be a TCP port number");
+  const port = values.port === undefined ? undefined : Number(values.port);
+  const policy = values.policy ? resolve(values.policy) : undefined;
+  const { createUnkernelRunner, createWasmRunner } = await import("./sdk.ts");
+  const runner = backend === "wasm"
+    ? (resultsRoot: string) => createWasmRunner({ resultsRoot, policy })
+    : (resultsRoot: string) => createUnkernelRunner({ resultsRoot, policy, guestImage: resolve(values["guest-image"]!), guestBun: resolve(values["guest-bun"]!), unkernelPackage, allowNetwork: values["allow-network"] === true });
+  const { createSandboxServer } = await import("./server.ts");
+  const server = await createSandboxServer({ runner, resultsRoot: resolve(values["results-dir"]), port, hostname: values.hostname });
+  await new Promise<void>(done => {
+    const stop = () => { process.off("SIGTERM", stop); process.off("SIGINT", stop); void server.stop().then(done); };
+    process.on("SIGTERM", stop); process.on("SIGINT", stop);
+  });
+  return 0;
+}
+
 /** Replace this process so caller cancellation reaches the actual supervisor. */
 function enterPrivateMountNamespace(args: string[]): never {
   const unshare = Bun.which("unshare");
@@ -92,19 +121,26 @@ export async function sandboxCli(args: string[], privateMount = false): Promise<
     "state-root": { type: "string" }, "cgroup-parent": { type: "string" },
     remove: { type: "string", multiple: true }, backend: { type: "string" },
     "guest-image": { type: "string" }, "guest-bun": { type: "string" }, "unkernel-package": { type: "string" },
-    "allow-network": { type: "boolean" },
+    "allow-network": { type: "boolean" }, "results-dir": { type: "string" }, port: { type: "string" }, hostname: { type: "string" },
   } });
   if (!values["experimental-sandbox"]) throw new Error("Sandbox commands require --experimental-sandbox; use only in a disposable Linux laboratory");
   if (values.backend !== "unkernel") {
     const unkernelOnly = (["guest-image", "guest-bun", "unkernel-package", "allow-network"] as const).filter(name => values[name] !== undefined);
     if (unkernelOnly.length) throw new Error(`--${unkernelOnly.join(", --")} requires --backend unkernel`);
   }
+  const serve = positionals.length === 1 && positionals[0] === "serve";
+  if (!serve) {
+    const serveOnly = (["results-dir", "port", "hostname"] as const).filter(name => values[name] !== undefined);
+    if (serveOnly.length) throw new Error(`--${serveOnly.join(", --")} requires sandbox serve`);
+  }
+  if (serve && (values.backend === undefined || values.backend === "linux")) throw new Error("sandbox serve requires --backend wasm or --backend unkernel");
   if (values.backend !== undefined && values.backend !== "linux") {
     const backend = values.backend;
     if (backend !== "wasm" && backend !== "unkernel") throw new Error("--backend must be linux, wasm, or unkernel");
-    if (positionals.length !== 1 || positionals[0] !== "run") throw new Error(`--backend ${backend} supports only sandbox run`);
+    if (positionals.length !== 1 || (positionals[0] !== "run" && positionals[0] !== "serve")) throw new Error(`--backend ${backend} supports only sandbox run and sandbox serve`);
     const linuxOnly = (["environment", "state-root", "cgroup-parent", "layout", "remove"] as const).filter(name => values[name] !== undefined);
     if (linuxOnly.length) throw new Error(`--backend ${backend} does not accept --${linuxOnly.join(", --")}`);
+    if (serve) return serveCli(backend, values);
     return runInProcessCli(backend, values);
   }
   if (process.platform !== "linux" || !["arm64", "x64"].includes(process.arch) || process.getuid?.() !== 0) throw new Error("Experimental sandbox requires root in a native Linux arm64/amd64 disposable host");

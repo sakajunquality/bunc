@@ -1,0 +1,9 @@
+# Used by BuildKit for examples/cloud-run/Dockerfile: keep local state,
+# credentials, and fetched assets out of the build context.
+.git
+node_modules
+dist
+.bunc-output
+.env
+.env.*
+*.log

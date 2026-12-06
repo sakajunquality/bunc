@@ -150,6 +150,10 @@ const result = await runner.run({ schemaVersion: 1, code: "console.log(Bun.versi
 
 See [`examples/execute/run-unkernel.ts`](../examples/execute/run-unkernel.ts).
 
+To take jobs over HTTP, one at a time, see the experimental
+[sandbox runner HTTP server](SANDBOX_SERVER.md) (`bunc sandbox serve --backend
+unkernel`) and its [Cloud Run example](../examples/cloud-run/README.md).
+
 ## Guest world
 
 Each job gets a new kernel instance with its own memory; nothing is shared
